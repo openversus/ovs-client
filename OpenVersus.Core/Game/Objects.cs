@@ -68,6 +68,14 @@ public sealed class ObjectArray
     internal const ulong ObjectsKey = 0x01B5DEAFD6B4068C;
     internal const int ItemSize = 24;
     internal const int ChunkItems = 65536;
+    /// <summary>
+    /// Squad Fight: FUObjectItem (UE 5.1, 24 bytes): UObject* Object at +0, int32 Flags (EInternalObjectFlags) at +8,
+    /// ClusterRootIndex +0xC, SerialNumber +0x10. AllocateUObjectIndex (rva 0x2D4CAA3..0x2D4CAB8) zeroes +8 and +0x10 and
+    /// sets 1 &lt;&lt; 31 (PendingConstruction) at +8 with lock cmpxchg, as the stock engine does.
+    /// </summary>
+    public const int ItemFlagsOffset = 8;
+    /// <summary>Squad Fight: EInternalObjectFlags::RootSet in UE 5.1 (1 &lt;&lt; 30; PendingConstruction is 1 &lt;&lt; 31).</summary>
+    public const int RootSetFlag = 1 << 30;
 
     private readonly IMemory _memory;
     private readonly nint _global;
@@ -232,6 +240,22 @@ public sealed class ObjectArray
         }
     }
 
+    /// <summary>
+    /// Squad Fight: the address of the FUObjectItem in slot <paramref name="index"/> (an object's InternalIndex), or 0 when
+    /// out of range or its chunk is unreadable. No walk: one read of the chunk table.
+    /// </summary>
+    public nint ItemAddress(int index)
+    {
+        if (index < 0 || index >= Count)
+        {
+            return 0;
+        }
+
+        return _memory.TryRead(_chunkTable + (nint)(index / ChunkItems) * sizeof(long), out nint chunk) && chunk != 0
+            ? chunk + (nint)(index % ChunkItems) * ItemSize
+            : 0;
+    }
+
     /// <summary>Every non-null object, reading each chunk in one go.</summary>
     public IEnumerable<nint> Objects()
     {
@@ -311,6 +335,21 @@ public sealed class ObjectFinder(GameImage image, IMemory memory, IGameNames nam
     /// </summary>
     public bool IsLiveOf(nint obj, nint uclass) =>
         uclass != 0 && IsLive(obj) && ObjectHeader.TryRead(memory, obj, out var header) && Inherits(memory, header.ClassPrivate, uclass);
+
+    /// <summary>
+    /// Squad Fight: <paramref name="obj"/>'s FUObjectItem in the object array (by its InternalIndex), or 0 when there is no
+    /// array or the slot does not hold <paramref name="obj"/>. No walk.
+    /// </summary>
+    public nint ObjectItem(nint obj)
+    {
+        if (obj == 0 || Array is not { } array || !memory.TryRead(obj + Mvs.ObjectInternalIndex, out int index))
+        {
+            return 0;
+        }
+
+        nint item = array.ItemAddress(index);
+        return item != 0 && memory.TryRead(item, out nint listed) && listed == obj ? item : 0;
+    }
 
     /// <summary>
     /// The object array, opened on first use rather than at plugin load: the plugin loads before

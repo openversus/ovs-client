@@ -279,6 +279,7 @@ public sealed class Client
         StartRollbackNode(isGame);
         Objects = new ObjectFinder(Image, ProcessMemory.Instance, EngineNames.Instance, Log, tryObjectArray: Status.UeFuncs);
         StockRulesHooks.Attach(Objects);
+        SquadSwap.Attach(Objects);
         StartBackgroundWork();
         return true;
     }
@@ -447,6 +448,16 @@ public sealed class Client
             panel.Start();
             _shutdown.Add(panel.Stop);
 
+            // Squad Fight: the pregame squad picker in Squad Fight lobbies (and the pregame and post-match scenes it drives).
+            var picker = new SquadPicker(Settings.ServerUrl, Http, Objects, Image, Log);
+            picker.Start();
+            _shutdown.Add(picker.Stop);
+
+            // Squad Fight: the match HUD (the squad's icons at the top, taken off as each is KO'd).
+            var squadHud = new SquadHud(Objects, Image, Log);
+            squadHud.Start();
+            _shutdown.Add(squadHud.Stop);
+
             // The Beta Speed a match with the mutator runs at is the server's: every player and the rollback server must agree.
             Start("OVS client settings", () => new ClientSettingsFetch(Settings.ServerUrl, Http, Log, GameSpeedHooks.SetBetaSpeed).Run());
         }
@@ -593,6 +604,8 @@ public sealed class Client
             Status.UeFuncs = Apply("UE Funcs", c, UeFunctionHooks.Apply);
             Status.Stocks = Apply("Stock Rules", c, StockRulesHooks.Apply);
             Status.FriendlyFire = Apply("Friendly Fire", c, FriendlyFireHooks.Apply);
+            Apply("Squad swap", c, SquadSwap.Apply);
+            Apply("Squad stats", c, SquadStats.Apply);
             GameSpeedHooks.Attach(Log, Settings.LabGameSpeedPercent);
             Status.CreatorCredits = Apply("Creator Credits", c, CreatorCreditHooks.Apply);
         }

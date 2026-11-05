@@ -189,6 +189,12 @@ public static unsafe class StockRulesHooks
             return;
         }
 
+        // Squad Fight: a Squad Fight match swaps the fighter here; the gateways are passed so the swap runs the original itself.
+        if (SquadSwap.On && HookGuard.Run("SquadSwapRespawn", (gameMode, victim), static s => SquadSwap.Respawn(s.gameMode, s.victim, s_respawn, s_setRespawnsRemaining), false))
+        {
+            return;
+        }
+
         s_respawn(gameMode, victim);
     }
 
@@ -229,6 +235,7 @@ public static unsafe class StockRulesHooks
             s_match = settings != null ? StartMatch(finder, settings) : null;
             FriendlyFireHooks.StartMatch(finder, gameMode, settings);
             GameSpeedHooks.StartMatch(finder, gameMode, settings);
+            SquadSwap.StartMatch(finder, settings);
             s_endBlockLogged = false;
             if (s_match != null)
             {
