@@ -459,6 +459,8 @@ public static unsafe class SquadSwap
             CodeWriter.TryWrite(entry + PlayerDataCharacter, firstCharacter);
             CodeWriter.TryWrite(entry + PlayerDataSkin, firstSkin);
             Log($"spawn: human {index}: {Name(character)} / {Name(skin)} -> pick 1 {first.Slug} ({Name(firstCharacter)} / {Name(firstSkin)})");
+            // 2026-11-05: pick 1's chosen perk set (SpawnPawns applies the entry's perks to the fighter it spawns).
+            WritePerks(entry, first.Perks, $"spawn: player {index} pick 1 {first.Slug}");
         }
 
         Log($"spawn: squads (hash {s_squadsHash}) {Squads()}; bLocalPlay {s_localPlay}");
@@ -505,7 +507,8 @@ public static unsafe class SquadSwap
         return true;
     }
 
-    private sealed record SwapPlan(nint GameMode, nint GameState, nint Victim, int PlayerIndex, int Team, int Lives, nint Character, nint Skin, string From, string To, int Pick, bool Bot);
+    private sealed record SwapPlan(nint GameMode, nint GameState, nint Victim, int PlayerIndex, int Team, int Lives, nint Character, nint Skin, string From, string To, int Pick, bool Bot,
+        IReadOnlyList<string>? Perks = null);
 
     /// <summary>The checks, before anything is touched: null for a normal respawn (logged why).</summary>
     private static SwapPlan? Plan(nint gameMode, nint victim)
@@ -596,7 +599,7 @@ public static unsafe class SquadSwap
             return null;
         }
 
-        return new SwapPlan(gameMode, gameState, victim, playerIndex, team, lives, nextCharacter, nextSkin, characterName, next.Slug, at + 2, isBot != 0);
+        return new SwapPlan(gameMode, gameState, victim, playerIndex, team, lives, nextCharacter, nextSkin, characterName, next.Slug, at + 2, isBot != 0, next.Perks);
     }
 
     /// <summary>Steps 3 to 9: the next fighter spawned, given the victim's player, input, registration, skin and lives, then placed.</summary>
@@ -644,6 +647,8 @@ public static unsafe class SquadSwap
         CodeWriter.TryRead(data + Mvs.GameplayPlayerDataPlayerIndex, out int dataIndex);
         CodeWriter.TryRead(data + Mvs.GameplayPlayerDataTeamIndex, out int dataTeam);
         Log($"step 4: player data copied; character 0x{character:X} ({Name(character)}) skin 0x{skin:X} ({Name(skin)}) index {dataIndex} team {dataTeam}");
+        // 4b. 2026-11-05: the pick's chosen perk set in place of the victim's (step 8b's ApplyPerks reads the pawn's list).
+        WritePerks(data, plan.Perks, $"step 4b: pick {plan.Pick} {plan.To}");
 
         // 5. IsLocalPlayer as the victim's.
         CodeWriter.TryRead(victim + PawnIsLocalPlayer, out byte local);
@@ -781,6 +786,38 @@ public static unsafe class SquadSwap
         parameters.Clear();
         Reflection.Invoke(s_desyncFrame, gameState, parameters[..sig.ParmsSize]);
         return MemoryMarshal.Read<int>(parameters[sig.ReturnValueOffset..]).ToString();
+    }
+
+    /// <summary>
+    /// 2026-11-05 (perk sets per fighter): a pick's chosen perks (slugs, frozen with the squad) written into a player data's
+    /// Perks (TArray&lt;UMvsPerkHsda*&gt; at +0x68), in place: the same objects on every client, so the simulations agree. Only
+    /// when every perk is loaded (<see cref="SquadPerks.Resolve"/>, which roots them) and the array's allocation holds them;
+    /// otherwise the list is left as it is (the game's perks). Logged.
+    /// </summary>
+    private static void WritePerks(nint playerData, IReadOnlyList<string>? perks, string step)
+    {
+        if (perks is not { Count: > 0 })
+        {
+            return;
+        }
+
+        var objects = SquadPerks.Resolve(perks);
+        CodeWriter.TryRead(playerData + PlayerDataPerks, out nint array);
+        CodeWriter.TryRead(playerData + PlayerDataPerks + 8, out int count);
+        CodeWriter.TryRead(playerData + PlayerDataPerks + 12, out int max);
+        if (objects == null || array == 0 || max < objects.Length)
+        {
+            Log($"{step}: perks [{string.Join(", ", perks)}] NOT written ({(objects == null ? "not all loaded" : $"array 0x{array:X} holds {max}")}); the game's {count} stay");
+            return;
+        }
+
+        for (int i = 0; i < objects.Length; i++)
+        {
+            CodeWriter.TryWrite(array + i * 8, objects[i]);
+        }
+
+        CodeWriter.TryWrite(playerData + PlayerDataPerks + 8, objects.Length);
+        Log($"{step}: perks [{string.Join(", ", perks)}] written ({count} before)");
     }
 
     /// <summary>

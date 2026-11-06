@@ -11,17 +11,17 @@ namespace OpenVersus.Game;
 /// SQUAD FIGHT (Tuggernuts 2026-10-29): the pregame squad picker. In a
 /// custom lobby with the Squad Fight mutator, the pregame screen (<see cref="PreMatchScreen"/>) shows the Squad test pak's
 /// WBP_OVS_SquadPicker: three cards for the player's picks and a roster grid of every fighter, with the game's own
-/// character-select portraits. Built as <see cref="ServerStatusPanel"/> is (the widget's class loaded from the pak, created,
-/// put on screen, fed through its functions); what a Blueprint cannot do is here: asking the server (GET /ovs/squad: whether
+/// character-select portraits. Since 2026-11-04 it is a child of our pregame screen (WBP_FaceOffScreen, OVS_SquadPicker), which
+/// shows it and lays the screen out itself in a Squad Fight match; this class finds it there and feeds it through its
+/// functions. What a Blueprint cannot do is here: asking the server (GET /ovs/squad: whether
 /// the lobby plays Squad Fight, the roster, the saved picks), reading the widget's clicks (its OVS_Clicked: a cell's index, or
 /// -2 for CLEAR), keeping the picks, and saving them (POST /ovs/squad/picks). A click on a picked fighter takes it out.
 /// Layout (2026-10-30): the widget is only the bar along the bottom (roster, CLEAR; no text); the squad stands in the
-/// game's own scene (<see cref="SquadScene"/>, names on top of the banners), and the game's READY / EDIT PERKS, nameplates and
-/// perks are laid out around the bar (<see cref="SquadFaceOff"/>), put back when the picker leaves.
-/// Controller (2026-10-30): the widget's cells and CLEAR are focusable (D-pad / stick move, A picks, X clears; the Blueprint
-/// does that); here: focus is put on the roster as the pregame opens when the last input was a gamepad (OVS_FocusGrid, retried
-/// for <see cref="FocusFor"/> while the game's own screen takes focus), EDIT PERKS' Down leads into the roster and the roster's
-/// Up back to EDIT PERKS (OVS_SetExit), and each focus move is logged.
+/// game's own scene (<see cref="SquadScene"/>, names on top of the banners); the picker's Blueprint lays the game's READY /
+/// EDIT PERKS, nameplates and perks out around the bar.
+/// Controller (2026-10-30): the widget's cells and CLEAR are focusable (D-pad / stick move, A picks, X clears), the roster takes
+/// focus as the pregame opens, EDIT PERKS' Down leads into the roster and the roster's Up back to EDIT PERKS: all the
+/// Blueprint's; here each focus move is logged.
 /// Anything that fails leaves the picker off and is logged once; it never touches gameplay.
 /// </summary>
 public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, ObjectFinder finder, GameImage image, ILogger log)
@@ -69,7 +69,7 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
     public static IReadOnlyList<Squadmate> Others => s_others;
 
     /// <summary>A pick of a frozen match squad: slug (as picked), CharacterData asset path, and the chosen skin's path (null: default).</summary>
-    public sealed record MatchPick(string Slug, string AssetPath, string? SkinPath)
+    public sealed record MatchPick(string Slug, string AssetPath, string? SkinPath, IReadOnlyList<string>? Perks = null)
     {
         /// <summary>The pick as a roster fighter (slug and asset path, without the skin).</summary>
         public Fighter Fighter => new(Slug, AssetPath);
@@ -161,14 +161,17 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
     private bool _picksAdopted;
     private nint _class;
     private nint _widget;
-    private nint _widgetLibrary;
+    private nint _widgetScreen;   // the pregame screen the picker was found in
     private SquadScene? _scene;   // SQUAD SCENE TEST
     private bool _sceneShown;     // SQUAD SCENE TEST
     private SquadEogScene? _eog;  // SQUAD EOG TEST
     private int _clickedOffset = -1;
     private int _focusedOffset = -1;   // OVS_Focused (the focused cell, -1 none); -1 here when the pak's widget predates it
     private int _inputTypeOffset = -1; // OVS_InputType (what OVS_FocusGrid read: -1 no subsystem, 0 mouse, 1 gamepad, 2 touch)
-    private GameFunction? _create, _addToViewport, _isInViewport, _setVisibility, _setCell, _setExit, _focusGrid, _screenId, _displayName;
+    private int _squadOffset = -1;     // OVS_Squad: the screen decided this pregame is Squad Fight (its current gameplay config)
+    private int _laidByOffset = -1;    // OVS_LaidBy: what decided the squad layout (0 nothing yet, 1 the screen's Construct, 2 the config event)
+    private int _laidByLogged = -1;
+    private GameFunction? _setVisibility, _setCell, _setPicks, _screenId, _displayName;
     private GameFunction? _setVariant, _setVariantArrows;   // round 3: the variants panel
     private SquadVariants? _variants;
     // Off (Tuggernuts, 2026-10-30): no variants panel for now (skin choice can come back as a feature); picks use default skins.
@@ -176,22 +179,21 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
     private bool _variantsHidden;
     // Controller and layout (2026-10-30), game thread only.
     private SceneEngine? _ui;            // calls on our widget with parameters by name
-    private SquadFaceOff? _faceOff;      // the game's pregame widgets around the bar
     // Round 5: the pregame's state machine (its current state, logged when it changes) and whether the game's perks screen is
     // up (the perk modal open, or the face-off screen not active), to put our camera back when it closes.
     private nint _pregameState;
     private bool? _perkView;
     private long _cameraAgainAt;
-    private nint _laidOut;               // the widget the exit and entry cell were last given to
-    private bool _focusReported;
-    private nint _exitGiven;
-    private bool _focusArmed;            // a new pregame: focus the roster (if on a gamepad)
-    private DateTime _focusUntil = DateTime.MinValue;
+    private int _picksGiven = -1;        // the pick count last given to OVS_SetPicks
     private int _lastFocused = -1;
     private readonly Dictionary<int, int> _cellOffsets = [];
     private const int VariantClick = 100, PrevClick = -3, NextClick = -4;   // OVS_Clicked codes of the variants panel
-    private const int EntryCell = 7;     // the top row's middle (16 a row): where focus lands, and where EDIT PERKS' Down leads
-    private static readonly TimeSpan FocusFor = TimeSpan.FromSeconds(2);
+    private SquadPerks? _perks;               // each fighter's perk sets and the chosen one (SquadPerks)
+    private GameFunction? _setPerkSetIcon, _setPerkChoice;   // OVS_SetPerkSetIcon(Row, Set, Slot, Icon, Visible), OVS_SetPerkChoice(Row, Set)
+    private int _perkChoiceOffset = -1;       // OVS_PerkChoice: each row's set, as the bar's arrows leave it
+    private bool _saveWanted;                 // a click changed the picks or a set: save once the rows are fed
+    // The picker is a child of our pregame screen (WBP_FaceOffScreen, menu pak): this name, the root overlay's last child.
+    private const string EmbeddedName = "OVS_SquadPicker";
     private string _shown = "";
     private string _lastScreen = "";
     private readonly Dictionary<string, byte[]> _portraits = [];
@@ -266,23 +268,8 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
     {
         // Only this pregame's picks: the saved ones are last match's (each pregame starts empty since 2026-10-30).
         var picks = s_squad.Select(f => f.Slug).ToList();
-        using var body = new MemoryStream();
-        using (var json = new Utf8JsonWriter(body))
-        {
-            json.WriteStartObject();
-            json.WriteStartArray("picks");
-            foreach (string pick in picks)
-            {
-                json.WriteStringValue(pick);
-            }
-
-            json.WriteEndArray();
-            json.WriteBoolean("lock", true);
-            json.WriteEndObject();
-        }
-
-        string text = Encoding.UTF8.GetString(body.ToArray());
-        var result = http.Post(picksUrl, "application/json", body.ToArray(), TimeSpan.FromSeconds(5));
+        string text = PicksBody(picks, lockSquad: true);
+        var result = http.Post(picksUrl, "application/json", Encoding.UTF8.GetBytes(text), TimeSpan.FromSeconds(5));
         log.Info($"[SquadPicker] match squads: lock {text}: {(result.Ok ? Encoding.UTF8.GetString(result.Body) : result.Error ?? $"HTTP {result.Status} {Encoding.UTF8.GetString(result.Body)}")}");
         if (result.Ok)
         {
@@ -327,7 +314,11 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
             {
                 if (k.TryGetProperty("slug", out var s) && s.GetString() is { Length: > 0 } slug && k.TryGetProperty("assetPath", out var a) && a.GetString() is { Length: > 0 } path)
                 {
-                    picks.Add(new MatchPick(slug, path, k.TryGetProperty("skin", out var skin) && skin.ValueKind == JsonValueKind.String ? skin.GetString() : null));
+                    // 2026-11-05: the pick's perk set (perk slugs; null: the game's own perks).
+                    IReadOnlyList<string>? perks = k.TryGetProperty("perks", out var pk) && pk.ValueKind == JsonValueKind.Array
+                        ? [.. pk.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null).OfType<string>()]
+                        : null;
+                    picks.Add(new MatchPick(slug, path, k.TryGetProperty("skin", out var skin) && skin.ValueKind == JsonValueKind.String ? skin.GetString() : null, perks));
                 }
             }
 
@@ -348,7 +339,7 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
         s_match = squads;
         s_matchArrived.Set();
         log.Info($"[SquadPicker] match squads: FROZEN for match {squads.MatchId} (hash {squads.Hash}, size {squads.Size}): "
-            + string.Join("; ", players.Select(p => $"player {p.PlayerIndex} {p.AccountId} team {p.Team} [{string.Join(", ", p.Picks.Select(k => k.Slug + (k.SkinPath != null ? $" ({k.SkinPath})" : "")))}]")));
+            + string.Join("; ", players.Select(p => $"player {p.PlayerIndex} {p.AccountId} team {p.Team} [{string.Join(", ", p.Picks.Select(k => k.Slug + (k.SkinPath != null ? $" ({k.SkinPath})" : "") + (k.Perks != null ? $" perks [{string.Join(" ", k.Perks)}]" : "")))}]")));
     }
 
     private void Fetch(Uri url)
@@ -382,6 +373,12 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
             bool active = root.TryGetProperty("active", out var a) && a.ValueKind == JsonValueKind.True;
             // How many fighters the lobby's mode takes (the server's "size"; Squad Fight 3), at most the widget's cards.
             int size = root.TryGetProperty("size", out var z) && z.ValueKind == JsonValueKind.Number && z.TryGetInt32(out int n) ? Math.Clamp(n, 1, Cards) : Cards;
+            // 2026-11-05: the player's custom perk pages, for each fighter's six sets (SquadPerks).
+            if (root.TryGetProperty("perkPages", out var perkPages))
+            {
+                SquadPerks.SetPages(perkPages);
+            }
+
             var previous = _state;
             _state = new State(active, roster, picks, size);
             // SQUAD HUD TEST: the other humans' picks ("others": [{accountId, team, picks}]), each pick a roster fighter.
@@ -443,7 +440,6 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
             if (screen == PreMatchScreen)
             {
                 _picksAdopted = false;
-                _focusArmed = true;
                 _pregameState = 0;
                 _perkView = null;
                 _cameraAgainAt = 0;
@@ -480,26 +476,15 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
         _onPicker = show || warming;
         if (!show || _state is not { } state)
         {
-            Hide();
-            // Round 5: the pregame is ending: the bar (and the perk rows on banners 2 and 3, which are in it) gone; the game's
-            // widgets and the scene are left as they are (they fade out with the pregame, and are forgotten when the screen
-            // changes, as before).
+            // Round 5: the pregame is ending: the bar (and the perk rows on banners 2 and 3, which are in it) gone; the screen's
+            // layout and the scene are left as they are (they fade out with the pregame). Otherwise the bar is the Blueprint's
+            // to show or not (it watches the match's world buffs).
             if (ending)
             {
+                Hide();
                 return;
             }
 
-            // SQUAD LAYOUT TEST: still on a pregame that is no longer Squad Fight: the game's widgets back as they were. Leaving the
-            // pregame: they are left alone (the screen dies with the pregame's world, and putting them back during its fade-out
-            // would flash the old nameplates); every pregame builds a fresh screen, so a normal one is never touched.
-            if (screen == PreMatchScreen)
-            {
-                _faceOff?.Restore();
-            }
-            else
-            {
-                _faceOff?.Forget();
-            }
             // SQUAD SCENE TEST: the pregame's world is going away; the scene forgets it.
             if (_sceneShown)
             {
@@ -537,7 +522,15 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
             return;
         }
 
-        SetVisibility(SelfHitTestInvisible);
+        // 2026-11-05 (Tuggernuts: a normal 1v1 after a Squad Fight got the squad scene): the server's "active" can still be the
+        // last lobby's as the pregame opens; the screen's own decision, from this match's gameplay config, is the one that
+        // counts. Until the picker says Squad Fight (OVS_Squad), nothing of ours is shown or fed.
+        if (_squadOffset >= 0 && SceneEngine.Read<byte>(_widget + _squadOffset) == 0)
+        {
+            LogOnce("not-squad:" + _widgetScreen, $"[SquadPicker] the pregame screen 0x{_widgetScreen:X} has not decided Squad Fight (OVS_Squad false): nothing shown (logged once per screen)");
+            return;
+        }
+
         if (!_sceneShown)
         {
             _sceneShown = true;
@@ -606,68 +599,47 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
         }
     }
 
-    // SQUAD LAYOUT TEST (2026-10-30): the game's pregame widgets around the bar, the gamepad's way in and out
-    // (EDIT PERKS' Down to the entry cell, the roster's Up to EDIT PERKS), focus on the roster as the pregame opens, and each
-    // focus move logged. Cheap when nothing changed.
+    // The pregame screen is laid out by the picker's own Blueprint (OVS_SquadTick / OVS_Lay: the bar shown, the game's widgets
+    // around it, EDIT PERKS' way down, the roster's focus, the perk copies on banners 2 and 3, 2026-11-04). Here only what it
+    // cannot know: the squad's pick count, the variants, the perks screen watch, and each focus move logged.
     private void Layout(State state, nint stateWidget)
     {
         _ui ??= new SceneEngine(finder, image, log, "SquadPicker");
-        _faceOff ??= new SquadFaceOff(finder, image, log);
-        int entry = Math.Clamp(EntryCell, 0, Math.Max(0, Math.Min(state.Roster.Count, Cells) - 1));
-        nint entryCell = CellWidget(entry);
-        if (_laidOut != _widget)
-        {
-            _laidOut = _widget;
-            _exitGiven = 0;
-            log.Info($"[SquadPicker] layout: entry cell {entry} (0x{entryCell:X}), OVS_Focused at +0x{_focusedOffset:X}, OVS_InputType at +0x{_inputTypeOffset:X}");
-        }
-
-        _faceOff.Apply(stateWidget, entryCell);
-        if (_setExit != null && _faceOff.ExitTarget != _exitGiven)
-        {
-            _exitGiven = _faceOff.ExitTarget;
-            _ui.Call(_setExit, _widget, ("Target", _exitGiven));
-            log.Info($"[SquadPicker] the roster's Up leads to 0x{_exitGiven:X}");
-        }
-
         int focused = Focused();
-        if (_focusArmed && _focusGrid != null)
-        {
-            _focusArmed = false;
-            _focusReported = false;
-            _focusUntil = DateTime.UtcNow + FocusFor;
-            log.Info($"[SquadPicker] pad: focusing cell {entry} (for {FocusFor.TotalSeconds:0} s, while it does not stick)");
-        }
-
-        // The game's screen gives READY focus as it activates, possibly after we did: ask again until a cell has it.
-        if (focused < 0 && DateTime.UtcNow < _focusUntil && _focusGrid != null)
-        {
-            // Always (Tuggernuts, round 3): the roster takes focus as the pregame opens whatever the last input was; a mouse
-            // still clicks anything, focus only decides where a pad or keyboard starts.
-            _ui.Call(_focusGrid, _widget, ("Index", entry), ("Always", true));
-        }
-        else if (!_focusReported && _focusGrid != null && (focused >= 0 || DateTime.UtcNow >= _focusUntil))
-        {
-            // Why the roster did or did not get focus: what the widget's OVS_FocusGrid read from CommonInputSubsystem.
-            _focusReported = true;
-            int input = _inputTypeOffset >= 0 && finder.Memory.TryRead(_widget + _inputTypeOffset, out int t) ? t : -3;
-            log.Info($"[SquadPicker] pad: entry focus {(focused >= 0 ? $"on cell {focused}" : "not taken")}; last input type {input} "
-                + "(-1 no input subsystem, 0 mouse/keyboard, 1 gamepad, 2 touch, -2 never asked, -3 old widget); "
-                + "from READY, Down twice (EDIT PERKS, then the roster) also gets in");
-        }
-
         LayoutVariants(state, stateWidget, focused);
-        _faceOff.CopyPerks(_widget, name => PropertyOffset(_class, name), _picks.Count);
+        if (_setPicks != null && _picks.Count != _picksGiven)
+        {
+            _picksGiven = _picks.Count;
+            _ui.Call(_setPicks, _widget, ("Count", _picksGiven));
+        }
+
+        // 2026-11-05: each fighter's chosen perk set on its row (the arrows cycle it); a click's save after that.
+        if (_setPerkSetIcon != null && _setPerkChoice != null)
+        {
+            _perks ??= new SquadPerks(finder, image, log);
+            _perks.Feed(_ui, _setPerkSetIcon, _setPerkChoice, _widget, _picks);
+            // The bar's arrows step the sets themselves; a stepped one is saved.
+            _saveWanted |= _perks.ReadChoices(_widget, _perkChoiceOffset, _picks);
+        }
+
+        if (_saveWanted)
+        {
+            _saveWanted = false;
+            _picksToSave = PicksBody([.. _picks], lockSquad: false);
+        }
+
         WatchPerkView(stateWidget);
+        // 2026-11-05: which of the screen's two moments put the squad layout up (the Construct, or the gameplay config's
+        // OnUpdatedAndLoaded), logged when it changes.
+        if (_laidByOffset >= 0 && SceneEngine.Read<int>(_widget + _laidByOffset) is var laidBy && laidBy != _laidByLogged)
+        {
+            _laidByLogged = laidBy;
+            log.Info($"[SquadPicker] squad layout: {laidBy switch { 1 => "decided at the screen's Construct", 2 => "decided when the gameplay config arrived", 0 => "not decided (yet)", _ => $"OVS_LaidBy {laidBy}" }}");
+        }
 
         if (focused != _lastFocused)
         {
             _lastFocused = focused;
-            if (focused >= 0)
-            {
-                _focusUntil = DateTime.MinValue;
-            }
-
             log.Info(focused >= 0
                 ? $"[SquadPicker] pad focus: cell {focused} ({(focused < state.Roster.Count ? state.Roster[focused].Slug : "?")})"
                 : "[SquadPicker] pad focus: off the roster");
@@ -770,21 +742,54 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
         }
 
         log.Info($"[SquadPicker] click {clicked}: picks [{string.Join(", ", _picks)}]");
+        _saveWanted = true;   // saved after this update's Layout has fed the perk rows (a new pick's set is in the body then)
+    }
+
+    // POST /ovs/squad/picks's body: the picks, each pick's chosen perk set (2026-11-05, "perks": {slug: [perk slugs]}), and
+    // "lock" for the match's lock.
+    private static string PicksBody(IReadOnlyList<string> picks, bool lockSquad)
+    {
         using var body = new MemoryStream();
         using (var json = new Utf8JsonWriter(body))
         {
             json.WriteStartObject();
             json.WriteStartArray("picks");
-            foreach (string pick in _picks)
+            foreach (string pick in picks)
             {
                 json.WriteStringValue(pick);
             }
 
             json.WriteEndArray();
+            var chosen = SquadPerks.ChosenPerks;
+            if (picks.Any(chosen.ContainsKey))
+            {
+                json.WriteStartObject("perks");
+                foreach (string pick in picks)
+                {
+                    if (chosen.TryGetValue(pick, out var perks) && perks.Length > 0)
+                    {
+                        json.WriteStartArray(pick);
+                        foreach (string perk in perks)
+                        {
+                            json.WriteStringValue(perk);
+                        }
+
+                        json.WriteEndArray();
+                    }
+                }
+
+                json.WriteEndObject();
+            }
+
+            if (lockSquad)
+            {
+                json.WriteBoolean("lock", true);
+            }
+
             json.WriteEndObject();
         }
 
-        _picksToSave = Encoding.UTF8.GetString(body.ToArray());
+        return Encoding.UTF8.GetString(body.ToArray());
     }
 
     // The cells and cards, again only when the roster or the picks changed.
@@ -848,7 +853,8 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
                 return true;
             }
 
-            return false;
+            // 2026-11-05: every perk and perk set, one a tick (the perk rows' sets; the game loads perks only as it needs them).
+            return (_perks ??= new SquadPerks(finder, image, log)).WarmOne();
         }
 
         Art(next);
@@ -949,86 +955,95 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
         }
     }
 
-    // As ServerStatusPanel.EnsureWidget: the class loaded once, a widget created and added whenever there is none.
-    private bool EnsureWidget(nint worldContext)
+    // The picker inside the pregame screen (the state widget's BaseWidget, our WBP_FaceOffScreen): its root overlay's child
+    // named OVS_SquadPicker, found once per screen; its functions read once per class.
+    private bool EnsureWidget(nint stateWidget)
     {
-        if (_widget != 0 && finder.IsLive(_widget) && InViewport())
+        _ui ??= new SceneEngine(finder, image, log, "SquadPicker");
+        nint screen = stateWidget == 0 ? 0 : _ui.Property<nint>(stateWidget, "BaseWidget");
+        if (_widget != 0 && finder.IsLive(_widget) && screen == _widgetScreen)
         {
             return true;
         }
 
         _widget = 0;
         _shown = "";
-        if (_class == 0 || !finder.IsLive(_class) || ObjectName(_class) != WidgetClassName)
+        _picksGiven = -1;
+        nint tree = screen != 0 ? _ui.Property<nint>(screen, "WidgetTree") : 0;
+        nint root = tree != 0 ? _ui.Property<nint>(tree, "RootWidget") : 0;
+        nint found = Embedded(root);
+        if (found == 0 || !ObjectHeader.TryRead(finder.Memory, found, out var header))
         {
-            _class = LoadObject(WidgetClassPath, asClass: true);
-            if (_class == 0)
+            LogOnce("embedded", $"[SquadPicker] no {EmbeddedName} in the pregame screen 0x{screen:X} (root 0x{root:X}): is the menu pak with our WBP_FaceOffScreen installed? (logged once)");
+            return false;
+        }
+
+        if (header.ClassPrivate != _class)
+        {
+            _class = header.ClassPrivate;
+            if (ObjectName(_class) != WidgetClassName)
             {
-                Fail($"the widget class {WidgetClassPath} did not load (is the Squad test pak installed?)");
+                Fail($"{EmbeddedName} is a {ObjectName(_class)}, not {WidgetClassName}");
+                _class = 0;
                 return false;
             }
 
             _setCell = Reflected("OVS_SetCell");
-            // 2026-10-30: the roster's way up, focus; optional (an older pak's widget has none of them).
-            _setExit = Reflected("OVS_SetExit");
-            _focusGrid = Reflected("OVS_FocusGrid");
+            _setPicks = Reflected("OVS_SetPicks");
+            _setPerkSetIcon = Reflected("OVS_SetPerkSetIcon");
+            _setPerkChoice = Reflected("OVS_SetPerkChoice");
+            _perkChoiceOffset = PropertyOffset(_class, "OVS_PerkChoice");
             _setVariant = Reflected("OVS_SetVariant");
             _setVariantArrows = Reflected("OVS_SetVariantArrows");
             _clickedOffset = PropertyOffset(_class, "OVS_Clicked");
             _focusedOffset = PropertyOffset(_class, "OVS_Focused");
             _inputTypeOffset = PropertyOffset(_class, "OVS_InputType");
-            _cellOffsets.Clear();
-            _create = Reflection.Find(finder, image, "WidgetBlueprintLibrary", "Create");
-            _addToViewport = Reflection.Find(finder, image, "UserWidget", "AddToViewport");
-            _isInViewport = Reflection.Find(finder, image, "Widget", "IsInViewport");
+            _laidByOffset = PropertyOffset(_class, "OVS_LaidBy");
+            _squadOffset = PropertyOffset(_class, "OVS_Squad");
             _setVisibility = Reflection.Find(finder, image, "Widget", "SetVisibility");
-            _widgetLibrary = finder.FindDefaultObject(finder.FindClass("WidgetBlueprintLibrary"));
-            if (_setCell?.Signature.Reflected == null || _clickedOffset < 0 || _create?.Signature.Reflected == null
-                || _addToViewport == null || _isInViewport == null || _setVisibility == null || _widgetLibrary == 0)
+            _cellOffsets.Clear();
+            if (_setCell?.Signature.Reflected == null || _clickedOffset < 0 || _setVisibility == null)
             {
-                Fail($"missing: OVS_SetCell {_setCell != null}, OVS_Clicked at {_clickedOffset}, engine functions " +
-                    $"{_create != null}/{_addToViewport != null}/{_isInViewport != null}/{_setVisibility != null}, library 0x{_widgetLibrary:X}");
+                Fail($"missing: OVS_SetCell {_setCell != null}, OVS_Clicked at {_clickedOffset}, SetVisibility {_setVisibility != null}");
+                _class = 0;
                 return false;
             }
 
-            log.Info($"[SquadPicker] {_setCell.Signature.Reflected}; OVS_Clicked at +0x{_clickedOffset:X}; "
-                + $"OVS_SetExit {_setExit != null}, OVS_FocusGrid {_focusGrid != null}, OVS_Focused at {_focusedOffset}");
+            log.Info($"[SquadPicker] {_setCell.Signature.Reflected}; OVS_Clicked at +0x{_clickedOffset:X}; OVS_SetPicks {_setPicks != null}, OVS_Focused at {_focusedOffset}");
         }
 
-        var create = _create!.Signature.Reflected!;
-        Span<byte> parameters = stackalloc byte[create.ParmsSize];
-        parameters.Clear();
-        foreach (var p in create.Parameters)
-        {
-            if (string.Equals(p.Name, "WorldContextObject", StringComparison.OrdinalIgnoreCase))
-            {
-                BitConverter.TryWriteBytes(parameters[p.Offset..], (long)worldContext);
-            }
-            else if (string.Equals(p.Name, "WidgetType", StringComparison.OrdinalIgnoreCase))
-            {
-                BitConverter.TryWriteBytes(parameters[p.Offset..], (long)_class);
-            }
-        }
-
-        Reflection.Invoke(_create, _widgetLibrary, parameters);
-        _widget = create.ReturnValueOffset >= 0 ? (nint)BitConverter.ToInt64(parameters[create.ReturnValueOffset..]) : 0;
-        if (_widget == 0)
-        {
-            LogOnce("create", "[SquadPicker] WidgetBlueprintLibrary::Create returned no widget (logged once)");
-            _class = 0;
-            return false;
-        }
-
+        _widget = found;
+        _widgetScreen = screen;
+        _laidByLogged = -1;
+        _perks?.Invalidate();
         CodeWriter.TryWrite(_widget + _clickedOffset, -1);
-        Span<byte> z = stackalloc byte[Math.Max(_addToViewport!.Signature.Reflected!.ParmsSize, 4)];
-        z.Clear();
-        // Above the pregame screen and the server panel (5).
-        BitConverter.TryWriteBytes(z, 20);
-        Reflection.Invoke(_addToViewport, _widget, z[.._addToViewport.Signature.Reflected.ParmsSize]);
-        log.Info("[SquadPicker] picker on screen");
+        log.Info($"[SquadPicker] picker found in the pregame screen 0x{screen:X}: 0x{_widget:X}");
         _variants?.Invalidate();
         _variantsHidden = false;
         return true;
+    }
+
+    // The root overlay's child named OVS_SquadPicker (the last one; every child is checked, in case the layout changes).
+    private nint Embedded(nint root)
+    {
+        if (root == 0 || !ObjectHeader.TryRead(finder.Memory, root, out var header) || _ui!.PropertyOffset(header.ClassPrivate, "Slots") is not (>= 0 and var slotsAt))
+        {
+            return 0;
+        }
+
+        nint slots = SceneEngine.Read<nint>(root + slotsAt);
+        int count = SceneEngine.Read<int>(root + slotsAt + 8);
+        for (int i = count - 1; slots != 0 && i >= 0 && i >= count - 64; i--)
+        {
+            nint slot = SceneEngine.Read<nint>(slots + i * 8);
+            nint content = slot != 0 ? _ui.Property<nint>(slot, "Content") : 0;
+            if (content != 0 && ObjectName(content) == EmbeddedName)
+            {
+                return content;
+            }
+        }
+
+        return 0;
     }
 
     private GameFunction? Reflected(string functionName)
@@ -1067,20 +1082,6 @@ public sealed unsafe class SquadPicker(string serverUrl, IHttpTransport http, Ob
         }
 
         return -1;
-    }
-
-    private bool InViewport()
-    {
-        var sig = _isInViewport?.Signature.Reflected;
-        if (sig is not { ReturnValueOffset: >= 0 })
-        {
-            return false;
-        }
-
-        Span<byte> parameters = stackalloc byte[sig.ParmsSize];
-        parameters.Clear();
-        Reflection.Invoke(_isInViewport!, _widget, parameters);
-        return parameters[sig.ReturnValueOffset] != 0;
     }
 
     private void SetVisibility(byte visibility)

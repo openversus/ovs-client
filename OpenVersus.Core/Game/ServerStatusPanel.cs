@@ -137,6 +137,11 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
             ["playing2v2"] = Count("playing", "2v2"),
             ["queuetg1"] = Count("searching", "1v1 Testing Grounds"),
             ["playingtg1"] = Count("playing", "1v1 Testing Grounds"),
+            // The ranked queues (2026-11-06: ranked 1v1 and 2v2 are the rated queues; 1v1 and 2v2 the normal ones).
+            ["queueranked1"] = Count("searching", "Ranked 1v1"),
+            ["playingranked1"] = Count("playing", "Ranked 1v1"),
+            ["queueranked2"] = Count("searching", "Ranked 2v2"),
+            ["playingranked2"] = Count("playing", "Ranked 2v2"),
             ["queueevent"] = Count("searching", eventQueue),
             ["playingevent"] = Count("playing", eventQueue),
             ["queuearena"] = Count("searching", "Arena"),
@@ -147,6 +152,8 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
             ["eventisffa"] = ffaOpen,
             ["eventopen"] = ffaOpen || Flag("testingGrounds2v2Open"),
             ["tg1open"] = Flag("testingGroundsOpen"),
+            // A server before the ranked queues sends no rankedOpen: the columns stay off then.
+            ["rankedopen"] = Flag("rankedOpen"),
             ["arenaopen"] = Flag("arenaOpen"),
             ["twosday"] = Flag("twosday"),
         };
