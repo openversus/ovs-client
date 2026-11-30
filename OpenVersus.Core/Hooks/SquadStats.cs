@@ -7,10 +7,10 @@ using Microsoft.Extensions.Logging;
 namespace OpenVersus.Hooks;
 
 /// <summary>
-/// Squad Fight: per-fighter stats for the post-game screen (Tuggernuts 2026-10-29). In a Squad Fight match, the damage each
+/// Squad Fight: per-fighter stats for the post-game screen (Tuggernuts 2026-10-29). In a Squad Fight (or, 2026-11-20, Tag Team) match, the damage each
 /// of the local player's fighters DEALT while it was the active one (the sum of the opponents' damage increases on the frames
 /// it was active) and its KOs (an opponent going down while it was active). Fed from this class's UMvsInputComponent::FixedTick
-/// post-hook (<see cref="Apply"/>), every simulated frame, reading only memory (no object walk). Steam's build only.
+/// post-hook (<see cref="Apply"/>), every simulated frame, reading only memory (no object walk). Steam's and Epic's builds.
 /// <para>
 /// API for the end-of-game screen: <see cref="Fighters"/> (one entry per squad slot, in pick order), <see cref="Mode"/> and
 /// <see cref="MatchSerial"/>. The snapshot is replaced (never mutated) as the match goes and kept after it ends, until the next
@@ -20,7 +20,8 @@ namespace OpenVersus.Hooks;
 public static unsafe class SquadStats
 {
     // UMvsInputComponent::FixedTick (this = component + 0xC0), entry hooked; the post-hook runs after the original returns.
-    private const uint InputFixedTickRva = 0x02633A70;
+    // Epic 0x028E5940 (2026-11-24): UMvsInputComponent's vtable slot there, the same instructions and prologue.
+    private static uint InputFixedTickRva => SquadSwap.ForBuild(0x02633A70u, 0x028E5940u);
     // mov [rsp+18h], rbx; push rsi; push rdi; push r12; push r14; push r15; sub rsp, 20h
     private static readonly byte[] s_fixedTickPrologue = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x20];
     private const int InputFixedTickInterface = 0xC0;
@@ -28,6 +29,9 @@ public static unsafe class SquadStats
     private const int GameStateStateManager = 0x390;
     private const int StateManagerCurrentFrame = 0x420;
     private static delegate* unmanaged<nint, nint, void> s_fixedTick;
+
+    /// <summary>Tag Team (2026-11-20): whether the FixedTick hook is in (TagSwap's tags run from it).</summary>
+    internal static bool Hooked => s_fixedTick != null;
 
     /// <summary>One fighter of the local player's squad: its slot (pick order), slug as the game sent it, damage dealt in percent
     /// points, KOs, and simulated frames it was the active fighter.</summary>
@@ -67,7 +71,7 @@ public static unsafe class SquadStats
     /// <summary>The local player's fighters with what each dealt; empty outside Squad Fight matches.</summary>
     public static IReadOnlyList<FighterStat> Fighters => s_fighters;
 
-    /// <summary>"squad_fight", or null when the last match was not one.</summary>
+    /// <summary>"squad_fight", "tag_team" (2026-11-20), or null when the last match was neither.</summary>
     public static string? Mode => s_mode;
 
     /// <summary>Goes up by one at each match start, so a screen can tell whether its numbers are the latest match's.</summary>
@@ -99,16 +103,10 @@ public static unsafe class SquadStats
     /// <summary>Whether this match is tracked (the FixedTick hook feeds <see cref="Human"/> and <see cref="Opponent"/> then).</summary>
     internal static bool Tracking => s_tracking;
 
-    /// <summary>Hooks UMvsInputComponent::FixedTick (Steam's build only), for the per-fighter stats of Squad Fight matches.</summary>
+    /// <summary>Hooks UMvsInputComponent::FixedTick (Steam's and Epic's builds), for the per-fighter stats of Squad Fight matches.</summary>
     public static bool Apply(HookContext c)
     {
         s_log ??= c.Log;
-        if (GameBuild.Current.IsEpic)
-        {
-            c.Log.Info("[SquadStats] off: Steam's build only");
-            return false;
-        }
-
         s_fixedTick = (delegate* unmanaged<nint, nint, void>)EntryHook.Install(c.Image.Address(InputFixedTickRva), s_fixedTickPrologue,
             (nint)(delegate* unmanaged<nint, nint, void>)&FixedTick);
         return true;
@@ -121,6 +119,12 @@ public static unsafe class SquadStats
         if (s_tracking)
         {
             HookGuard.Run("SquadStatsFixedTick", tickInterface, static t => AfterFixedTick(t - InputFixedTickInterface));
+        }
+
+        // Tag Team (2026-11-20): the tag's trigger, after the stats saw this frame (one entry hook on FixedTick, shared).
+        if (TagSwap.Active)
+        {
+            HookGuard.Run("TagFixedTick", tickInterface, static t => TagSwap.AfterFixedTick(t - InputFixedTickInterface));
         }
     }
 
@@ -182,7 +186,7 @@ public static unsafe class SquadStats
         return slot;
     }
 
-    /// <summary>A new match (SquadSwap.StartMatch, every match): tracked with the Squad Fight world buff.</summary>
+    /// <summary>A new match (SquadSwap.StartMatch, every match): tracked with the Squad Fight or (2026-11-20) Tag Team world buff.</summary>
     internal static void StartMatch(MatchSettings? settings)
     {
         s_serial++;
@@ -195,9 +199,9 @@ public static unsafe class SquadStats
         s_activeSlot = -1;
         s_lastFrame = int.MinValue;
         s_slotOf.Clear();
-        bool squad = settings?.HasWorldBuff(SquadSwap.WorldBuff) == true;
-        s_tracking = squad;
-        s_mode = squad ? "squad_fight" : null;
+        bool squad = settings?.HasWorldBuff(SquadSwap.WorldBuff) == true, tag = !squad && settings?.HasWorldBuff(TagSwap.WorldBuff) == true;
+        s_tracking = squad || tag;
+        s_mode = squad ? "squad_fight" : tag ? "tag_team" : null;
         // ONLINE SQUAD TEST: the local player's frozen squad for this match (what the swaps use), else the local picks.
         var squadPicks = SquadSwap.FightersOf(SquadSwap.LocalPlayerIndex) ?? SquadPicker.Squad;
         int n = s_tracking ? squadPicks.Count : 0;
@@ -396,6 +400,22 @@ public static unsafe class SquadStats
     /// <summary>Round 6: the same for one fighter (by its CharacterData asset path), or null.</summary>
     internal static double? DealtBy(int playerIndex, string? assetPath) =>
         assetPath != null && DealtOf(playerIndex) is { } dealt ? dealt.GetValueOrDefault(SquadSwap.ObjectName(assetPath), 0.0) : null;
+
+    /// <summary>
+    /// Tag Team's Break recharge (2026-11-20): the game's TotalDamageDealt counter of <paramref name="pawn"/> as this frame's
+    /// <see cref="Sample"/> read it (the FixedTick hook samples every fighter before TagSwap runs); false while it is not found.
+    /// </summary>
+    internal static bool TryDealtCounter(nint pawn, out double value)
+    {
+        value = 0;
+        if (!s_tracking || !s_dealt.TryGetValue(pawn, out var p) || p.Stat == 0)
+        {
+            return false;
+        }
+
+        value = p.Latest;
+        return true;
+    }
 
     // Every fighter pawn's frame (the FixedTick hook, local, remote and bots): its counter read, its swap-in and KO logged.
     private static void Sample(nint pawn)

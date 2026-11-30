@@ -379,6 +379,40 @@ public sealed class SquadScene(ObjectFinder finder, GameImage image, ILogger log
 
         _e.CallManager("HideTarget", ("TargetPoint", _e.Name(slot.Player)), ("Hidden", false));
         _e.CallManager("HideTarget", ("TargetPoint", _e.Name(BannerTag(slot))), ("Hidden", false));
+        HidePodiumsAt(slot.Player, label);
+    }
+
+    /// <summary>How near a podium's centre stands to a slot's point to be that slot's (the scene's other spots are 450+ apart).</summary>
+    private const double PodiumReach = 250.0;
+
+    /// <summary>
+    /// 2026-11-20 (Tuggernuts: "player 3 still has the thing under them"): the far-right fighter stood on a podium. Our extra
+    /// slots never ask for one (no podium in SpawnCharacterPreview or SpawnLighting), so it is the scene's own, spawned at the
+    /// spot the game uses for that point (FF_Character): every podium actor (BP_Podium_Base_C or a subclass) whose centre is
+    /// within <see cref="PodiumReach"/> of the slot's fighter in the floor plane is hidden (SetActorHiddenInGame). Every podium
+    /// is logged with its distance, so a miss shows which one it was.
+    /// </summary>
+    private void HidePodiumsAt(string tag, string label)
+    {
+        nint fighter = _e.Preview(tag);
+        nint point = _e.Point(tag);
+        SceneVec at = _e.Location(fighter != 0 ? fighter : point);
+        if (fighter == 0 && point == 0)
+        {
+            return;
+        }
+
+        foreach (nint podium in finder.FindInstancesOfClass(finder.FindClass("BP_Podium_Base_C")))
+        {
+            SceneVec where = _e.Location(podium);
+            double distance = Math.Sqrt((where.X - at.X) * (where.X - at.X) + (where.Y - at.Y) * (where.Y - at.Y));
+            bool hide = distance <= PodiumReach;
+            Log($"{label}: podium 0x{podium:X} ({_e.ObjectName(podium)}) at {where}, {distance:0} from {tag} {at}{(hide ? ": hidden" : "")}");
+            if (hide && _e.FunctionOn(podium, "SetActorHiddenInGame") is { } hideFn)
+            {
+                _e.Call(hideFn, podium, ("bNewHidden", true));
+            }
+        }
     }
 
     // Round 4: the red side. The opponent's pick 1 in their own slot (when the server shares their picks), picks 2 and 3 in

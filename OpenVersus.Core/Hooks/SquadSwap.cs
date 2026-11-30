@@ -9,8 +9,8 @@ namespace OpenVersus.Hooks;
 /// <summary>
 /// SQUAD FIGHT (2026-10-29): in a match whose world buffs
 /// include <see cref="WorldBuff"/>, each KO of the local player swaps in the next fighter of their squad (the pregame
-/// picks, <see cref="SquadPicker.Squad"/>). Steam's build only (the RVAs are
-/// Steam's, each checked at <see cref="Apply"/>). Two halves, as the research recommends (scratchpad
+/// picks, <see cref="SquadPicker.Squad"/>). Steam's and Epic's builds (the RVAs are
+/// each build's, each checked at <see cref="Apply"/>). Two halves, as the research recommends (scratchpad
 /// squad-swap-research.md, sections 0, 2, 3 and 5):
 /// <list type="bullet">
 /// <item>Hook A, <see cref="Respawn"/>, from StockRulesHooks' AMvsGameModeBase::Respawn hook: the victim is retired the
@@ -37,29 +37,44 @@ public static unsafe class SquadSwap
     /// <summary>The world buff that turns the swap on for a match.</summary>
     public const string WorldBuff = "ovs_squad_fight";
 
-    // Steam RVAs (research section 0), each with the bytes it starts with there (checked at Apply).
-    internal const uint SpawnPlayerPawnRva = 0x02989070;      // AMvsGameState::SpawnPlayerPawn, GameState vtable +0x798
-    internal const uint RegisterNewPawnRva = 0x02988D50;      // AMvsGameState::RegisterNewPawn, GameState vtable +0x7A8
-    private const uint PlayerDataAssignRva = 0x02366260;     // FGameplayPlayerData::operator=(this, const other&)
-    private const uint SetupPlayerInputRva = 0x012671E0;     // APfgFixedGameStateBase::SetupPlayerInput
-    private const uint ApplyVariantRva = 0x02962500;         // UMvsVariantComponent::ApplyVariant(this, USkinData*)
-    private const uint VariantComponentClassRva = 0x0246EDA0; // UMvsVariantComponent::StaticClass (SpawnPawns 0x02989B36)
-    private const uint RegisterInputBufferRva = 0x0125D520;  // UPfgNetcodeSession::RegisterInputBuffer(this, iface*)
-    private const uint GetRegisteredPawnByPlayerIndexRva = 0x01265990; // APfgFixedGameStateBase::GetRegisteredPawnByPlayerIndex(GS, int)
+    // Steam RVAs (research section 0), each with the bytes it starts with there (checked at Apply), and the Epic Games Store
+    // build's (2026-11-24, Tuggernuts: "surely it's the same game, so I think we need to port it to Epic"): each found from
+    // the Steam one through the code around it (an exact match with call targets and RIP displacements as wildcards, or the
+    // call SpawnPawns makes at the same place in both builds), its instructions compared. Where Epic's compiler laid a
+    // function out differently its own start bytes are below; the struct offsets every function uses are the same.
+    internal static uint SpawnPlayerPawnRva => ForBuild(0x02989070, 0x0293C3F0);      // AMvsGameState::SpawnPlayerPawn, GameState vtable +0x798
+    internal static uint RegisterNewPawnRva => ForBuild(0x02988D50, 0x029392B0);      // AMvsGameState::RegisterNewPawn, GameState vtable +0x7A8
+    private static uint PlayerDataAssignRva => ForBuild(0x02366260, 0x02354400);     // FGameplayPlayerData::operator=(this, const other&)
+    private static uint SetupPlayerInputRva => ForBuild(0x012671E0, 0x0121E930);     // APfgFixedGameStateBase::SetupPlayerInput
+    private static uint ApplyVariantRva => ForBuild(0x02962500, 0x028DAAE0);         // UMvsVariantComponent::ApplyVariant(this, USkinData*)
+    private static uint VariantComponentClassRva => ForBuild(0x0246EDA0, 0x0245CEC0); // UMvsVariantComponent::StaticClass (SpawnPawns 0x02989B36)
+    private const uint RegisterInputBufferRva = 0x0125D520;  // UPfgNetcodeSession::RegisterInputBuffer(this, iface*), Steam only
+    // Epic inlines RegisterInputBuffer into its callers (SetupPlayerInput 0x0121EA8C-0x0121EAB8): the interface's player index
+    // (its vtable +0x40), the session's player entry for it, found or added (Steam 0x0125DEC0, Epic 0x01212170), and the
+    // interface stored at the entry's +0x20. RegisterInputBuffer does those three on Epic.
+    private const uint EpicSessionPlayerForRva = 0x01212170;
+    private static readonly byte[] s_epicSessionPlayerForStart = [0x40, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x68, 0x48, 0x8D, 0xB9, 0x10, 0x06, 0x00, 0x00];
+    private const int InputInterfacePlayerIndexSlot = 0x40;
+    private static delegate* unmanaged<nint, int, nint> s_sessionPlayerFor;
+    private static uint GetRegisteredPawnByPlayerIndexRva => ForBuild(0x01265990, 0x01212E50); // APfgFixedGameStateBase::GetRegisteredPawnByPlayerIndex(GS, int)
     // APfgFixedGameStateBase::DisableTrackedObject(GS, obj), entry hooked for Hook B. mov [rsp+18h], rbx; push rbp; push rsi; push rdi
-    private const uint DisableTrackedObjectRva = 0x01264F30;
-    private static readonly byte[] s_disablePrologue = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57];
+    private static uint DisableTrackedObjectRva => ForBuild(0x01264F30, 0x0120EEB0);
+    // Epic: mov [rsp+10h], rdx; push rbp; push r15 (the same function, laid out differently: SetupBotController's thunk
+    // 0x0121F260 jumps to it as Steam's 0x01267510 jumps to 0x01264F30).
+    private static byte[] s_disablePrologue => ForBuild([0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57], [0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x41, 0x57]);
     // The pawn's transform interface (pawn+0x328) vtable +0x70: GetFightPlaneLocation(this, FPfgFixedVector2D* out) -> out,
     // read for the SYNC lines' position.
-    private const uint GetFightPlaneLocationRva = 0x011E8F60;
+    private static uint GetFightPlaneLocationRva => ForBuild(0x011E8F60, 0x011D8110);
     private static readonly byte[] s_getFightPlaneStart = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83, 0x79, 0x38, 0x00, 0x48, 0x8B, 0xDA];
     private const int PawnTransformInterface = 0x328;
     private const int TransformGetFightPlaneSlot = 0x70;
     private static readonly byte[] s_spawnPlayerPawnStart = [0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08, 0x49, 0x89, 0x6B, 0x18, 0x49, 0x89, 0x73, 0x20, 0x57];
     private static readonly byte[] s_registerNewPawnStart = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9];
     private static readonly byte[] s_playerDataAssignStart = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x57, 0x48, 0x83];
-    private static readonly byte[] s_setupPlayerInputStart = [0x48, 0x85, 0xD2, 0x0F, 0x84, 0x21, 0x02, 0x00, 0x00, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x56, 0x57];
-    private static readonly byte[] s_applyVariantStart = [0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24];
+    private static byte[] s_setupPlayerInputStart => ForBuild([0x48, 0x85, 0xD2, 0x0F, 0x84, 0x21, 0x02, 0x00, 0x00, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x56, 0x57],
+        [0x48, 0x85, 0xD2, 0x0F, 0x84, 0x2F, 0x02, 0x00, 0x00, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x56, 0x57]);
+    private static byte[] s_applyVariantStart => ForBuild([0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24],
+        [0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x57, 0x41, 0x54, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24]);
     private static readonly byte[] s_variantComponentClassStart = [0x4C, 0x8B, 0xDC, 0x48, 0x83, 0xEC, 0x78, 0x48, 0x8B, 0x05];
     private static readonly byte[] s_registerInputBufferStart = [0x48, 0x85, 0xD2, 0x74, 0x31, 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20];
     // Round 7 (bots swap too): APfgFixedGameStateBase::SetupBotController(GS, pawn, int difficultyMin, int difficultyMax,
@@ -67,29 +82,31 @@ public static unsafe class SquadSwap
     // (0x02989A59) while GS+0x571 (bAreBotsEnabled) is set: input buffer mode 3, NetcodeSession.RegisterInputBuffer, the AI
     // controller spawned and its brain. The last argument is SpawnPawns' lambda that hands the AI the player data's
     // BotBehaviorParams; an empty one ({null, 0}) is skipped by the callee (0x01267015) and freed by nobody.
-    private const uint SetupBotControllerRva = 0x01266C80;
-    private static readonly byte[] s_setupBotControllerStart = [0x40, 0x55, 0x56, 0x57, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x90];
+    private static uint SetupBotControllerRva => ForBuild(0x01266C80, 0x0121E300);
+    private static byte[] s_setupBotControllerStart => ForBuild([0x40, 0x55, 0x56, 0x57, 0x41, 0x55, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x90],
+        [0x40, 0x55, 0x56, 0x57, 0x41, 0x55, 0x48, 0x8D, 0xAC, 0x24, 0x78, 0xFF, 0xFF, 0xFF]);
     private const int GameStateBotsEnabled = 0x571;           // APfgFixedGameStateBase::bAreBotsEnabled (SpawnPawns 0x02989981)
     private const int PlayerDataBotDifficultyMin = 0xD8, PlayerDataBotDifficultyMax = 0xDC, PlayerDataBehaviorTreeOverride = 0xA8;
     private static delegate* unmanaged<nint, nint, int, int, nint, byte, nint, void> s_setupBotController;
     // AMvsGameState::SpawnPawns(this, bool bLocalPlay), the implementation (research section 1): hooked so the squad's first
-    // pick is the fighter the match starts with. Prologue: mov [rsp+10h],dl; push rbp; push rbx; push rdi.
-    private const uint SpawnPawnsRva = 0x029896E0;
-    private static readonly byte[] s_spawnPawnsPrologue = [0x88, 0x54, 0x24, 0x10, 0x55, 0x53, 0x57];
+    // pick is the fighter the match starts with. Prologue: mov [rsp+10h],dl; push rbp; push rbx; push rdi (Epic: push rsi
+    // where Steam pushes rdi).
+    private static uint SpawnPawnsRva => ForBuild(0x029896E0, 0x0293CB30);
+    private static byte[] s_spawnPawnsPrologue => ForBuild([0x88, 0x54, 0x24, 0x10, 0x55, 0x53, 0x57], [0x88, 0x54, 0x24, 0x10, 0x55, 0x53, 0x56]);
     private const int GameplayConfigPlayers = 0x70;          // UMvsGameplayConfig::Players, TArray<FGameplayPlayerData>
     private const int GameplayPlayerDataSize = 0x158;
 
     // ONLINE SQUAD TEST (2026-10-30): the rest of SpawnPawns' per-player setup after ApplyVariant (0x02989B59-0x02989C96), run
     // on a swapped-in fighter as on a match-start one, from its own player data (the victim's, the same on every client).
-    private const uint ArmorSetupRva = 0x026213C0;           // on the pawn's armor component (class 0x022D8D30), (this)
-    private const uint SetTauntsRva = 0x02649370;            // UMvsTauntComponent (class 0x02457BA0), (this, const TArray<UTauntData*>*)
-    private const uint ApplyPerksRva = 0x02989E30;           // AMvsGameState::ApplyPerks(GS, pawn, const TArray<perk>*, bool teammate, bool localPlay)
-    private const uint ApplyPlayerBuffsRva = 0x0298A2A0;     // (GS, pawn, const FGameplayPlayerData*): the player's meta buffs
-    private const uint ApplyGemsRva = 0x02989190;            // (GS, pawn, const TArray<FMvsGemSlotData>*, config + 0x120)
-    private const uint SetRingoutVfxRva = 0x02648EB0;        // UMvsRingoutComponent (class 0x024327B0), (this, URingOutVfxData*)
-    private const uint ArmorComponentClassRva = 0x022D8D30;
-    private const uint TauntComponentClassRva = 0x02457BA0;
-    private const uint RingoutComponentClassRva = 0x024327B0;
+    private static uint ArmorSetupRva => ForBuild(0x026213C0, 0x028CAB30);           // on the pawn's armor component (class 0x022D8D30), (this)
+    private static uint SetTauntsRva => ForBuild(0x02649370, 0x028FFDF0);            // UMvsTauntComponent (class 0x02457BA0), (this, const TArray<UTauntData*>*)
+    private static uint ApplyPerksRva => ForBuild(0x02989E30, 0x0293D290);           // AMvsGameState::ApplyPerks(GS, pawn, const TArray<perk>*, bool teammate, bool localPlay)
+    private static uint ApplyPlayerBuffsRva => ForBuild(0x0298A2A0, 0x0293D700);     // (GS, pawn, const FGameplayPlayerData*): the player's meta buffs
+    private static uint ApplyGemsRva => ForBuild(0x02989190, 0x0293C510);            // (GS, pawn, const TArray<FMvsGemSlotData>*, config + 0x120)
+    private static uint SetRingoutVfxRva => ForBuild(0x02648EB0, 0x028FF930);        // UMvsRingoutComponent (class 0x024327B0), (this, URingOutVfxData*)
+    private static uint ArmorComponentClassRva => ForBuild(0x022D8D30, 0x022C6EC0);
+    private static uint TauntComponentClassRva => ForBuild(0x02457BA0, 0x02445CC0);
+    private static uint RingoutComponentClassRva => ForBuild(0x024327B0, 0x024208A0);
     private static readonly byte[] s_armorSetupStart = [0x40, 0x55, 0x48, 0x83, 0xEC, 0x70, 0x83, 0xB9, 0x10, 0x03, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xE9];
     private static readonly byte[] s_setTauntsStart = [0x48, 0x89, 0x74, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x81, 0xA8, 0x00];
     private static readonly byte[] s_applyPerksStart = [0x44, 0x88, 0x4C, 0x24, 0x20, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x48, 0x8D, 0x6C];
@@ -212,22 +229,42 @@ public static unsafe class SquadSwap
     /// <summary>Whether this match swaps fighters (Hook B runs only then).</summary>
     public static bool On => s_on;
 
+    /// <summary>
+    /// Whether a KO runs the swap (StockRulesHooks' Respawn hook asks): Squad Fight, or (2026-11-20, Tuggernuts: "one life a
+    /// piece. when your person dies, they are out and youre stuck with the other person") Tag Team, whose KO brings the
+    /// partner in for good (<see cref="TagSwap.KoPartner"/>).
+    /// </summary>
+    internal static bool KoSwaps => s_on || TagSwap.Active;
+
+    // Tag Team's KO rules: only without Squad Fight's world buff, so a Squad Fight match swaps exactly as before.
+    private static bool TagTeamKo => !s_on && TagSwap.Active;
+
+    // Tag Team (2026-11-20): the pawns a Tag Team KO swap retired or spawned this match, whose disables get Hook B as Squad
+    // Fight's do (a tag's own disables stay TagSwap's). Game thread.
+    private static readonly HashSet<nint> s_tagKoPawns = [];
+
+    /// <summary>Tag Team (2026-11-20): whether Apply found every function (TagSwap's tags reuse them).</summary>
+    internal static bool Ready => s_ready;
+
     /// <summary>The object finder, for SquadStats.</summary>
     internal static ObjectFinder? Finder => s_finder;
+
+    /// <summary>The game image (set in Apply), for SwapFx's reflected calls.</summary>
+    internal static GameImage? Image => s_image;
 
     /// <summary>The object finder the squad's fighters are found through.</summary>
     public static void Attach(ObjectFinder finder) => s_finder = finder;
 
-    /// <summary>Checks that every function the swap calls starts where and as the research found (Steam's build only).</summary>
+    /// <summary>The Steam or the Epic Games Store value, by the build this game runs (chosen before any hook is applied).</summary>
+    internal static uint ForBuild(uint steam, uint epic) => GameBuild.Current.IsEpic ? epic : steam;
+
+    /// <summary>The Steam or the Epic Games Store start bytes, by the build this game runs.</summary>
+    internal static byte[] ForBuild(byte[] steam, byte[] epic) => GameBuild.Current.IsEpic ? epic : steam;
+
+    /// <summary>Checks that every function the swap calls starts where and as the research found (Steam's and Epic's builds).</summary>
     public static bool Apply(HookContext c)
     {
         s_log = c.Log;
-        if (GameBuild.Current.IsEpic)
-        {
-            c.Log.Info("[SquadSwap] off: Steam's build only");
-            return false;
-        }
-
         var image = c.Image;
         s_image = image;
         CodeWriter.Expect(image.Address(SpawnPlayerPawnRva), s_spawnPlayerPawnStart);
@@ -236,7 +273,17 @@ public static unsafe class SquadSwap
         CodeWriter.Expect(image.Address(SetupPlayerInputRva), s_setupPlayerInputStart);
         CodeWriter.Expect(image.Address(ApplyVariantRva), s_applyVariantStart);
         CodeWriter.Expect(image.Address(VariantComponentClassRva), s_variantComponentClassStart);
-        CodeWriter.Expect(image.Address(RegisterInputBufferRva), s_registerInputBufferStart);
+        if (GameBuild.Current.IsEpic)
+        {
+            CodeWriter.Expect(image.Address(EpicSessionPlayerForRva), s_epicSessionPlayerForStart);
+            s_sessionPlayerFor = (delegate* unmanaged<nint, int, nint>)image.Address(EpicSessionPlayerForRva);
+        }
+        else
+        {
+            CodeWriter.Expect(image.Address(RegisterInputBufferRva), s_registerInputBufferStart);
+            s_registerInputBuffer = (delegate* unmanaged<nint, nint, void>)image.Address(RegisterInputBufferRva);
+        }
+
         CodeWriter.Expect(image.Address(SetupBotControllerRva), s_setupBotControllerStart);
         CodeWriter.Expect(image.Address(GetFightPlaneLocationRva), s_getFightPlaneStart);
 
@@ -248,7 +295,6 @@ public static unsafe class SquadSwap
         s_setupPlayerInput = (delegate* unmanaged<nint, nint, int, nint, byte, byte, void>)image.Address(SetupPlayerInputRva);
         s_applyVariant = (delegate* unmanaged<nint, nint, void>)image.Address(ApplyVariantRva);
         s_variantComponentClass = (delegate* unmanaged<nint>)image.Address(VariantComponentClassRva);
-        s_registerInputBuffer = (delegate* unmanaged<nint, nint, void>)image.Address(RegisterInputBufferRva);
         s_setupBotController = (delegate* unmanaged<nint, nint, int, int, nint, byte, nint, void>)image.Address(SetupBotControllerRva);
         s_registeredByIndex = (delegate* unmanaged<nint, int, nint>)image.Address(GetRegisteredPawnByPlayerIndexRva);
         s_getFightPlaneAddress = image.Address(GetFightPlaneLocationRva);
@@ -277,7 +323,7 @@ public static unsafe class SquadSwap
         s_spawnPawns = (delegate* unmanaged<nint, byte, void>)EntryHook.Install(image.Address(SpawnPawnsRva), s_spawnPawnsPrologue,
             (nint)(delegate* unmanaged<nint, byte, void>)&SpawnPawns);
         s_ready = true;
-        c.Log.Info($"[SquadSwap] TEST build: each KO of a human swaps in the next fighter of their squad (the match's frozen squads, every player's, on every client) in matches with world buff {WorldBuff}");
+        c.Log.Info($"[SquadSwap] {GameBuild.Current.Name} build: each KO of a human swaps in the next fighter of their squad (the match's frozen squads, every player's, on every client) in matches with world buff {WorldBuff}");
         return true;
     }
 
@@ -288,13 +334,16 @@ public static unsafe class SquadSwap
     public static void StartMatch(ObjectFinder finder, MatchSettings? settings)
     {
         s_on = false;
-        SquadStats.StartMatch(settings); // the post-game stats and the HUD's KO marks: every match (tracked in Squad Fight)
+        s_tagKoPawns.Clear();
+        MatchPointHooks.StartMatch();   // 2026-11-20: the match point announcer's per-match state (every match)
+        // Every match's (2026-11-20): BindInput reads it for Tag Team's tags and KO swaps too.
+        s_matchType = settings?.MatchType ?? 0;
+        SquadStats.StartMatch(settings); // the post-game stats and the HUD's KO marks: every match (tracked in Squad Fight and Tag Team)
         if (!s_ready || settings == null || !settings.HasWorldBuff(WorldBuff))
         {
             return;
         }
 
-        s_matchType = settings.MatchType;
         s_on = true;
         s_log?.Info($"[SquadSwap] match start: on (match type {s_matchType}); squads (hash {s_squadsHash}) {Squads()}"
             + (s_squads.Count == 0 ? "; no squads, every respawn stays normal" : ""));
@@ -320,6 +369,12 @@ public static unsafe class SquadSwap
             : s_squadAccounts.Where(a => string.Equals(a.Value, accountId, StringComparison.OrdinalIgnoreCase)).Select(a => FightersOf(a.Key)).FirstOrDefault(f => f != null);
 
     private static nint s_spawnGameState;
+
+    /// <summary>
+    /// The game state of the last SpawnPawns (the match's simulation game state, kept after it), 0 before any. For logs and
+    /// presentation (MatchPointHooks' frame), never for a swap decision.
+    /// </summary>
+    internal static nint MatchGameState => s_spawnGameState;
 
     /// <summary>
     /// ONLINE SQUAD TEST: the local player's index (the netcode session's, as SetupPlayerInput tells local from remote) in the
@@ -361,7 +416,8 @@ public static unsafe class SquadSwap
 
         nint config = finder.FindInstanceOfClass(finder.FindClass("MvsGameplayConfig"));
         bool read = MatchSettings.TryRead(finder.Memory, config, out var settings);
-        if (!read || !settings.HasWorldBuff(WorldBuff))
+        // Tag Team (2026-11-20): its squads are frozen and start on pick 1 the same way (the server's size 2).
+        if (!read || !(settings.HasWorldBuff(WorldBuff) || settings.HasWorldBuff(TagSwap.WorldBuff)))
         {
             return;
         }
@@ -472,7 +528,7 @@ public static unsafe class SquadSwap
     /// </summary>
     public static bool Respawn(nint gameMode, nint victim, delegate* unmanaged<nint, nint, void> respawn, delegate* unmanaged<nint, int, void> setRespawns)
     {
-        if (!s_on || respawn == null || setRespawns == null)
+        if (!KoSwaps || respawn == null || setRespawns == null)
         {
             return false;
         }
@@ -487,28 +543,39 @@ public static unsafe class SquadSwap
             return false;
         }
 
-        // 1-2. Retired the engine's way: 0 lives, then the original Respawn queues DestroySpawnedActor(RespawnLimitReached)
-        // (disabled at the end of this frame while the deferred flag is set). Called on the gateway, past our stock rule.
-        setRespawns(victim, 0);
-        respawn(gameMode, victim);
-        CodeWriter.TryRead(victim + PawnAlreadyDestroyed, out byte destroyed);
-        Log($"step 2: victim 0x{victim:X} lives 0, original Respawn done; AlreadyDestroyed {destroyed}, {State(plan.GameState, victim, plan.PlayerIndex)}");
-        if (destroyed == 0)
+        // 2026-11-20 (Tuggernuts: "the announcer keeps saying 'match point' every time i swap characters"): from the retire to
+        // the placement, a match point announcement is our swap's doing (MatchPointHooks skips it).
+        MatchPointHooks.EnterSwap("KO swap", Frames(plan.GameState).Frame);
+        try
         {
-            setRespawns(victim, plan.Lives);
-            Log($"step 2: the victim was not retired; lives back to {plan.Lives}, no swap (it stays dead this time)");
+            // 1-2. Retired the engine's way: 0 lives, then the original Respawn queues DestroySpawnedActor(RespawnLimitReached)
+            // (disabled at the end of this frame while the deferred flag is set). Called on the gateway, past our stock rule.
+            setRespawns(victim, 0);
+            respawn(gameMode, victim);
+            CodeWriter.TryRead(victim + PawnAlreadyDestroyed, out byte destroyed);
+            Log($"step 2: victim 0x{victim:X} lives 0, original Respawn done; AlreadyDestroyed {destroyed}, {State(plan.GameState, victim, plan.PlayerIndex)}");
+            if (destroyed == 0)
+            {
+                setRespawns(victim, plan.Lives);
+                Log($"step 2: the victim was not retired; lives back to {plan.Lives}, no swap (it stays dead this time)");
+                return true;
+            }
+
+            s_koTimer?.Mark("retire");
+            s_respawn = respawn;
+            s_setRespawns = setRespawns;
+            HookGuard.Run("SquadSwapSpawn", plan, static p => Swap(p));
             return true;
         }
-
-        s_koTimer?.Mark("retire");
-        s_respawn = respawn;
-        s_setRespawns = setRespawns;
-        HookGuard.Run("SquadSwapSpawn", plan, static p => Swap(p));
-        return true;
+        finally
+        {
+            MatchPointHooks.ExitSwap();
+        }
     }
 
+    // Tag (2026-11-20): Tag Team's KO plan (the partner, its carried damage, the slots out); null in Squad Fight.
     private sealed record SwapPlan(nint GameMode, nint GameState, nint Victim, int PlayerIndex, int Team, int Lives, nint Character, nint Skin, string From, string To, int Pick, bool Bot,
-        IReadOnlyList<string>? Perks = null);
+        IReadOnlyList<string>? Perks = null, TagSwap.KoPlan? Tag = null);
 
     /// <summary>The checks, before anything is touched: null for a normal respawn (logged why).</summary>
     private static SwapPlan? Plan(nint gameMode, nint victim)
@@ -552,7 +619,35 @@ public static unsafe class SquadSwap
             }
         }
 
-        if (at + 1 >= squad.Count)
+        // Tag Team (2026-11-20, one life a piece): the partner is the slot not KO'd yet, whichever is benched (a player who
+        // tagged has pick 2 active and pick 1 benched), with the damage it had when benched; nobody left: a normal respawn.
+        TagSwap.KoPlan? tag = null;
+        int nextSlot = at + 1;
+        if (TagTeamKo)
+        {
+            // Only a real 0 is out of lives (a stock rule ended it). A custom match counts ringouts to win and its fighters respawn
+            // without end (lives -1): the partner comes in on the first KO, and the server's ringout lock (2) ends the match at the
+            // second (2026-11-20: a bot at lives -1 came back as itself, "Tag Team: no lives left").
+            if (lives == 0)
+            {
+                Log($"respawn: {who}; Tag Team: no lives left; normal respawn");
+                return null;
+            }
+
+            tag = TagSwap.KoPartner(victim, playerIndex, squad, who);
+            if (tag == null)
+            {
+                return null;
+            }
+
+            nextSlot = tag.Slot;
+            if (lives > 1)
+            {
+                Log($"respawn: {who}; Tag Team: {lives} lives left after this KO, not 1 (the server locks Tag Team to 2 lives a player: is the lock in?); "
+                    + "the partner comes in, and a KO of it would then respawn it as itself");
+            }
+        }
+        else if (at + 1 >= squad.Count)
         {
             Log($"respawn: {who}; squad [{string.Join(", ", squad.Select(f => f.Slug))}] has no fighter after this one; normal respawn");
             return null;
@@ -561,7 +656,7 @@ public static unsafe class SquadSwap
         // Found or loaded now, never kept from earlier: the asi's pointers keep nothing alive, and the garbage collector
         // deleted Superman's between the loading screen and the first KO (2026-10-29: both crashes, names "None"). From here
         // on the new pawn's player data references them, which keeps them.
-        var next = squad[at + 1];
+        var next = squad[nextSlot];
         var (nextCharacter, nextSkin) = LoadPick(next);
         if (nextCharacter == 0 || nextSkin == 0 || Name(nextCharacter) == "None" || Name(nextSkin) == "None")
         {
@@ -569,7 +664,7 @@ public static unsafe class SquadSwap
             return null;
         }
 
-        Log($"respawn: {who}; next in squad: {next.Slug} (pick {at + 2}), CharacterData 0x{nextCharacter:X} ({Name(nextCharacter)}) skin 0x{nextSkin:X} ({Name(nextSkin)})");
+        Log($"respawn: {who}; next in squad: {next.Slug} (pick {nextSlot + 1}{(tag != null ? ", Tag Team partner" : "")}), CharacterData 0x{nextCharacter:X} ({Name(nextCharacter)}) skin 0x{nextSkin:X} ({Name(nextSkin)})");
 
         if (playerIndex is < 0 or >= 16)
         {
@@ -590,8 +685,8 @@ public static unsafe class SquadSwap
         CodeWriter.TryRead(vtable + GameStateSpawnPlayerPawnSlot, out nint spawnSlot);
         CodeWriter.TryRead(vtable + GameStateRegisterNewPawnSlot, out nint registerSlot);
         Log($"step 1: {who}; game state 0x{gameState:X} ({Name(gameState)}) deferred {deferred}; "
-            + $"vtable+0x798 0x{spawnSlot:X} ({(spawnSlot == s_spawnPlayerPawnAddress ? "SpawnPlayerPawn" : "NOT 0x02989070")}), "
-            + $"+0x7A8 0x{registerSlot:X} ({(registerSlot == s_registerNewPawnAddress ? "RegisterNewPawn" : "NOT 0x02988D50")}); "
+            + $"vtable+0x798 0x{spawnSlot:X} ({(spawnSlot == s_spawnPlayerPawnAddress ? "SpawnPlayerPawn" : $"NOT 0x{SpawnPlayerPawnRva:X8}")}), "
+            + $"+0x7A8 0x{registerSlot:X} ({(registerSlot == s_registerNewPawnAddress ? "RegisterNewPawn" : $"NOT 0x{RegisterNewPawnRva:X8}")}); "
             + State(gameState, victim, playerIndex));
         if (spawnSlot == 0 || registerSlot == 0)
         {
@@ -599,7 +694,7 @@ public static unsafe class SquadSwap
             return null;
         }
 
-        return new SwapPlan(gameMode, gameState, victim, playerIndex, team, lives, nextCharacter, nextSkin, characterName, next.Slug, at + 2, isBot != 0, next.Perks);
+        return new SwapPlan(gameMode, gameState, victim, playerIndex, team, lives, nextCharacter, nextSkin, characterName, next.Slug, nextSlot + 1, isBot != 0, next.Perks, tag);
     }
 
     /// <summary>Steps 3 to 9: the next fighter spawned, given the victim's player, input, registration, skin and lives, then placed.</summary>
@@ -611,58 +706,193 @@ public static unsafe class SquadSwap
         nint victim = plan.Victim;
         int index = plan.PlayerIndex;
 
+        // 3 to 8c, the steps a Tag Team tag spawns its fighter with too (SpawnFighter).
+        // Tag Team (2026-11-20): the partner comes in with the damage it had when benched (SpawnFighter's step 4c).
+        long? carried = plan.Tag?.Damage;
+        if (plan.Tag != null)
+        {
+            s_tagKoPawns.Add(victim);
+        }
+
+        nint pawn = SpawnFighter(gameState, victim, 0, index, plan.Team, plan.Bot, plan.Character, plan.Skin, plan.Perks, $"pick {plan.Pick} {plan.To}", carried, s_koTimer);
+        if (pawn == 0)
+        {
+            return;
+        }
+
+        if (plan.Tag != null)
+        {
+            s_tagKoPawns.Add(pawn);
+        }
+
+        // 9. The victim's lives, then the original Respawn places it (respawn point, DoRespawn, facing, OnRespawnOccurred).
+        // Tag Team: the carried damage stays the player data's starting damage through it (in case the respawn resets the
+        // damage from it), then is put back; if the damage still is not the carried one, it is written directly.
+        var heldStart = carried is { } hold ? HoldStartingDamage(pawn, hold) : default;
+        setRespawns(pawn, plan.Lives);
+        respawn(plan.GameMode, pawn);
+        CodeWriter.TryRead(pawn + Mvs.PawnRespawnsRemaining, out int lives);
+        CodeWriter.TryRead(pawn + Mvs.PawnIsDead, out byte dead);
+        Log($"step 9: lives set to {plan.Lives}, original Respawn done; pawn lives {lives} dead {dead}; {State(gameState, pawn, index)}");
+        if (carried is { } wanted)
+        {
+            KeepCarriedDamage(pawn, wanted, heldStart);
+        }
+
+        s_koTimer?.Mark("respawn+place");
+        Log($"swap done: player {index} is now 0x{pawn:X} ({Name(pawn)})");
+        if (plan.Tag != null)
+        {
+            TagSwap.AfterKoSwap(gameState, victim, pawn, index, plan.Bot, plan.Tag);
+        }
+        // 10. The retired fighter off the camera (it stays, disabled, where it was KO'd: the camera kept framing it).
+        StockRulesHooks.KeepOffCamera(victim);
+        // 11. A bot's name on the HUD is its fighter's (bUseCharacterDisplayName), set once at match start: the new fighter's.
+        if (plan.Bot)
+        {
+            HudName(index, plan.Character);
+        }
+
+        Log($"timing: {s_koTimer}");
+        Sync(gameState, plan.Tag != null ? "tag-ko" : "swap", index,
+            $"{plan.From} -> {plan.To} (pick {plan.Pick}{(plan.Tag != null ? $", slot {plan.Tag.VictimSlot} out for good" : "")})", pawn, $"victim lives {plan.Lives}");
+    }
+
+    /// <summary>
+    /// Tag Team's KO swap (2026-11-20): the player data's StartingDamage (and Handicap in match types 2 and 5) set to
+    /// <paramref name="damage"/> for the original Respawn; returns what was there, for <see cref="KeepCarriedDamage"/>.
+    /// </summary>
+    private static (long Starting, long Handicap) HoldStartingDamage(nint pawn, long damage)
+    {
+        nint data = pawn + Mvs.FixedCharacterGameplayPlayerData;
+        CodeWriter.TryRead(data + PlayerDataStartingDamage, out long starting);
+        CodeWriter.TryRead(data + PlayerDataHandicap, out long handicap);
+        CodeWriter.TryWrite(data + PlayerDataStartingDamage, damage);
+        if (s_matchType is 2 or 5)
+        {
+            CodeWriter.TryWrite(data + PlayerDataHandicap, damage);
+        }
+
+        return (starting, handicap);
+    }
+
+    /// <summary>
+    /// After the original Respawn of a Tag Team partner: StartingDamage and Handicap put back, and the damage checked against
+    /// the carried one; written directly when the respawn left another (no OnDamageChanged: the game's HUD may show the old
+    /// figure until the next hit). Logged either way, so a test shows which path it took.
+    /// </summary>
+    private static void KeepCarriedDamage(nint pawn, long wanted, (long Starting, long Handicap) held)
+    {
+        nint data = pawn + Mvs.FixedCharacterGameplayPlayerData;
+        CodeWriter.TryWrite(data + PlayerDataStartingDamage, held.Starting);
+        CodeWriter.TryWrite(data + PlayerDataHandicap, held.Handicap);
+        CodeWriter.TryRead(pawn + PawnDamageComponent, out nint damageComponent);
+        CodeWriter.TryRead(damageComponent + DamageValueOffset, out long damage);
+        if (damage == wanted || damageComponent == 0)
+        {
+            Log($"step 9b: Tag Team partner's damage after the respawn {Pct(damage)} (carried {Pct(wanted)}); StartingDamage and Handicap back to {Pct(held.Starting)} / {Pct(held.Handicap)}");
+            return;
+        }
+
+        CodeWriter.TryWrite(damageComponent + DamageValueOffset, wanted);
+        CodeWriter.TryRead(damageComponent + DamageValueOffset, out long now);
+        Log($"step 9b: the respawn left the Tag Team partner at {Pct(damage)}, not the carried {Pct(wanted)}: written directly, now {Pct(now)} (HUD not notified); "
+            + $"StartingDamage and Handicap back to {Pct(held.Starting)} / {Pct(held.Handicap)}");
+    }
+
+    // FGameplayPlayerData's starting damage (FPfgFixedPoint), applied at RegisterNewPawn's OnPawnRegistered (0x02620430), and
+    // its Handicap, used instead in match types 2 and 5 (Tag Team's carried damage).
+    private const int PlayerDataLabStartingDamage = 0x104;
+    private const int PlayerDataStartingDamage = 0x108;
+    private const int PlayerDataHandicap = 0x110;
+
+    /// <summary>
+    /// Steps 3 to 8c of a KO swap, shared with Tag Team's tags (2026-11-20; TagSwap kept its own copy of steps 3 to 8 before):
+    /// a new pawn of <paramref name="newCharacter"/> / <paramref name="newSkin"/> for player <paramref name="index"/>, spawned
+    /// (SpawnPlayerPawn), given <paramref name="from"/>'s player data with the new character, skin and <paramref name="perks"/>,
+    /// its IsLocalPlayer, its input (a bot's AI controller, or SetupPlayerInput and <paramref name="from"/>'s input ring, from
+    /// <paramref name="fromBuffer"/> or else the buffer found for it), registered (RegisterNewPawn), its skin applied, the rest of
+    /// SpawnPawns' setup and our mutators' buffs. With <paramref name="startDamage"/> (a tag's carried damage) the pawn registers
+    /// with that damage, as its StartingDamage (Handicap in match types 2 and 5), put back afterwards. From inside the
+    /// simulation, after <paramref name="from"/> was retired; the same calls with the same data on every client. Returns the new
+    /// pawn, 0 when the spawn failed (logged; the player then has no fighter).
+    /// </summary>
+    internal static nint SpawnFighter(nint gameState, nint from, nint fromBuffer, int index, int team, bool bot, nint newCharacter, nint newSkin,
+        IReadOnlyList<string>? perks, string pick, long? startDamage, SwapTimer? timer, Action<string>? log = null)
+    {
+        log ??= Log;
+
         // 3. SpawnPlayerPawn(GS, TSoftClassPtr*, bIsBot, Team, PlayerIndex) through the vtable, as SpawnPawns calls it, with
         // a copy of the fighter's NewNetcodeBaseCharacter whose SubPathString is empty: the callee frees that FString.
         byte* softClass = stackalloc byte[SoftPtrSize];
         new Span<byte>(softClass, SoftPtrSize).Clear();
-        if (!CodeWriter.TryRead(plan.Character + CharacterDataNetcodeCharacter, new Span<byte>(softClass, SoftPtrSubPathString)))
+        if (!CodeWriter.TryRead(newCharacter + CharacterDataNetcodeCharacter, new Span<byte>(softClass, SoftPtrSubPathString)))
         {
-            Log("step 3: the fighter's NewNetcodeBaseCharacter unreadable; NO SWAP, the player has no fighter now");
-            return;
+            log("step 3: the fighter's NewNetcodeBaseCharacter unreadable; NO SWAP, the player has no fighter now");
+            return 0;
         }
 
         CodeWriter.TryRead(gameState, out nint vtable);
         CodeWriter.TryRead(vtable + GameStateSpawnPlayerPawnSlot, out nint spawnSlot);
         var spawn = (delegate* unmanaged<nint, nint, byte, int, int, nint>)spawnSlot;
-        Log($"step 3: SpawnPlayerPawn(0x{gameState:X}, class weak 0x{*(long*)softClass:X16}, bot {(plan.Bot ? 1 : 0)}, team {plan.Team}, index {index}) via 0x{spawnSlot:X}");
-        nint pawn = spawn(gameState, (nint)softClass, plan.Bot ? (byte)1 : (byte)0, plan.Team, index);
+        log($"step 3: SpawnPlayerPawn(0x{gameState:X}, class weak 0x{*(long*)softClass:X16}, bot {(bot ? 1 : 0)}, team {team}, index {index}) via 0x{spawnSlot:X}");
+        nint pawn = spawn(gameState, (nint)softClass, bot ? (byte)1 : (byte)0, team, index);
         CodeWriter.TryRead(pawn + Mvs.PawnPlayerIndex, out int newIndex);
         CodeWriter.TryRead(pawn + ObjectPfgDisabled, out byte disabled);
-        Log($"step 3: new pawn 0x{pawn:X} ({Name(pawn)}) index {newIndex} disabled {disabled}");
+        log($"step 3: new pawn 0x{pawn:X} ({Name(pawn)}) index {newIndex} disabled {disabled}");
         if (pawn == 0)
         {
-            Log("step 3: SpawnPlayerPawn returned null; NO SWAP, the player has no fighter now");
-            return;
+            log("step 3: SpawnPlayerPawn returned null; NO SWAP, the player has no fighter now");
+            return 0;
         }
 
-        s_koTimer?.Mark("spawn");
+        timer?.Mark("spawn");
         // 4. The victim's player data, then the fighter's character and skin.
         nint data = pawn + Mvs.FixedCharacterGameplayPlayerData;
-        s_assignPlayerData(data, victim + Mvs.FixedCharacterGameplayPlayerData);
-        CodeWriter.TryWrite(data + PlayerDataCharacter, plan.Character);
-        CodeWriter.TryWrite(data + PlayerDataSkin, plan.Skin);
+        s_assignPlayerData(data, from + Mvs.FixedCharacterGameplayPlayerData);
+        CodeWriter.TryWrite(data + PlayerDataCharacter, newCharacter);
+        CodeWriter.TryWrite(data + PlayerDataSkin, newSkin);
 
         CodeWriter.TryRead(data + PlayerDataCharacter, out nint character);
         CodeWriter.TryRead(data + PlayerDataSkin, out nint skin);
         CodeWriter.TryRead(data + Mvs.GameplayPlayerDataPlayerIndex, out int dataIndex);
         CodeWriter.TryRead(data + Mvs.GameplayPlayerDataTeamIndex, out int dataTeam);
-        Log($"step 4: player data copied; character 0x{character:X} ({Name(character)}) skin 0x{skin:X} ({Name(skin)}) index {dataIndex} team {dataTeam}");
+        log($"step 4: player data copied; character 0x{character:X} ({Name(character)}) skin 0x{skin:X} ({Name(skin)}) index {dataIndex} team {dataTeam}");
         // 4b. 2026-11-05: the pick's chosen perk set in place of the victim's (step 8b's ApplyPerks reads the pawn's list).
-        WritePerks(data, plan.Perks, $"step 4b: pick {plan.Pick} {plan.To}");
+        WritePerks(data, perks, $"step 4b: {pick}", log);
+
+        // 4c. Tag Team (2026-11-20, from TagSwap's step 5): the carried damage where RegisterNewPawn's OnPawnRegistered applies
+        // it, StartingDamage, or Handicap in match types 2 and 5; both put back after the registration (step 7), so a later
+        // respawn sees what a match-start pawn has.
+        CodeWriter.TryRead(data + PlayerDataStartingDamage, out long savedStarting);
+        CodeWriter.TryRead(data + PlayerDataHandicap, out long savedHandicap);
+        if (startDamage is { } carried)
+        {
+            CodeWriter.TryRead(data + PlayerDataLabStartingDamage, out int labStarting);
+            bool handicapPath = s_matchType is 2 or 5;
+            CodeWriter.TryWrite(data + PlayerDataStartingDamage, carried);
+            if (handicapPath)
+            {
+                CodeWriter.TryWrite(data + PlayerDataHandicap, carried);
+            }
+
+            log($"step 4c: match type {s_matchType} ({(s_matchType == MatchSettings.LabMatchType ? "lab: LabStartingDamage applies, not ours" : handicapPath ? "Handicap applies" : "StartingDamage applies")}); "
+                + $"StartingDamage {Pct(savedStarting)} Handicap {Pct(savedHandicap)} Lab {labStarting} -> {Pct(carried)}");
+        }
 
         // 5. IsLocalPlayer as the victim's.
-        CodeWriter.TryRead(victim + PawnIsLocalPlayer, out byte local);
+        CodeWriter.TryRead(from + PawnIsLocalPlayer, out byte local);
         CodeWriter.TryWrite(pawn + PawnIsLocalPlayer, local);
-        Log($"step 5: IsLocalPlayer {local}");
+        log($"step 5: IsLocalPlayer {local}");
 
-        s_koTimer?.Mark("data");
+        timer?.Mark("data");
         // 6. Input, as SpawnPawns' human branch (0x02989A60): a LocalControllerId of -1 is the pawn's index in local play
         // (match type 2), otherwise 0. SetupPlayerInput itself tells local from remote (the session's local player index):
         // a remote player's pawn gets a remote-mode buffer and no PlayerController, as at match start.
-        var (victimBuffer, _) = FindInputBuffer(gameState, victim);
+        nint victimBuffer = fromBuffer != 0 ? fromBuffer : FindInputBuffer(gameState, from).Buffer;
         // Round 7: a bot's new pawn as SpawnPawns sets a bot up (while the game state has bots enabled): its AI controller,
         // with the player data's difficulty and behavior tree override; no ring copy (its inputs come from its AI).
-        if (plan.Bot && CodeWriter.TryRead(gameState + GameStateBotsEnabled, out byte botsEnabled) && botsEnabled != 0)
+        if (bot && CodeWriter.TryRead(gameState + GameStateBotsEnabled, out byte botsEnabled) && botsEnabled != 0)
         {
             CodeWriter.TryRead(data + PlayerDataBotDifficultyMin, out int difficultyMin);
             CodeWriter.TryRead(data + PlayerDataBotDifficultyMax, out int difficultyMax);
@@ -671,54 +901,205 @@ public static unsafe class SquadSwap
             emptyFunction[1] = 0;
             s_setupBotController(gameState, pawn, difficultyMin, difficultyMax, data + PlayerDataBehaviorTreeOverride, 1, (nint)emptyFunction);
             var (botBuffer, _) = FindInputBuffer(gameState, pawn);
-            Log($"step 6: a bot: SetupBotController(difficulty {difficultyMin}-{difficultyMax}, behavior tree override, register input); "
+            log($"step 6: a bot: SetupBotController(difficulty {difficultyMin}-{difficultyMax}, behavior tree override, register input); "
                 + $"input buffer 0x{botBuffer:X}");
-            s_koTimer?.Mark("input");
-            goto Registered;
-        }
-
-        BindInput(gameState, pawn, "step 6");
-        // 6b. ONLINE SQUAD TEST: the victim's input ring (and last polled frame) copied into the new buffer:
-        // the local client's buffer already holds its inputs for the next input-delay frames, which the other client gets
-        // from the network; without the copy, the new local fighter would miss them on this client only.
-        var (newBuffer, _) = FindInputBuffer(gameState, pawn);
-        if (victimBuffer != 0 && newBuffer != 0 && victimBuffer != newBuffer)
-        {
-            CopyRing(victimBuffer, newBuffer, Frames(gameState).Frame, "step 6b");
         }
         else
         {
-            Log($"step 6b: ring NOT copied (victim buffer 0x{victimBuffer:X}, new 0x{newBuffer:X})");
+            BindInput(gameState, pawn, "step 6", log);
+            // 6b. ONLINE SQUAD TEST: the victim's input ring (and last polled frame) copied into the new buffer:
+            // the local client's buffer already holds its inputs for the next input-delay frames, which the other client gets
+            // from the network; without the copy, the new local fighter would miss them on this client only. (A tag: ring[f-1]
+            // keeps the held taunt, so holding it is not a new press next frame.)
+            var (newBuffer, _) = FindInputBuffer(gameState, pawn);
+            if (victimBuffer != 0 && newBuffer != 0 && victimBuffer != newBuffer)
+            {
+                CopyRing(victimBuffer, newBuffer, Frames(gameState).Frame, "step 6b", log);
+            }
+            else
+            {
+                log($"step 6b: ring NOT copied (victim buffer 0x{victimBuffer:X}, new 0x{newBuffer:X})");
+            }
         }
 
-        s_koTimer?.Mark("input");
-    Registered:
+        timer?.Mark("input");
         // 7. RegisterNewPawn through the vtable (HUD init, OnPawnRegistered, GameMode->RegisterCharacter).
         CodeWriter.TryRead(vtable + GameStateRegisterNewPawnSlot, out nint registerSlot);
         ((delegate* unmanaged<nint, nint, void>)registerSlot)(gameState, pawn);
-        Log($"step 7: RegisterNewPawn via 0x{registerSlot:X} done; {State(gameState, pawn, index)}");
+        log($"step 7: RegisterNewPawn via 0x{registerSlot:X} done; {State(gameState, pawn, index)}");
+        if (startDamage is { } wanted)
+        {
+            CodeWriter.TryWrite(data + PlayerDataStartingDamage, savedStarting);
+            CodeWriter.TryWrite(data + PlayerDataHandicap, savedHandicap);
+            CodeWriter.TryRead(pawn + PawnDamageComponent, out nint damageComponent);
+            CodeWriter.TryRead(damageComponent + DamageValueOffset, out long damage);
+            log($"step 7: damage {Pct(damage)}; StartingDamage and Handicap back to {Pct(savedStarting)} / {Pct(savedHandicap)}");
+            if (damage != wanted && damageComponent != 0)
+            {
+                // Not applied by the engine (lab type, or a value it does not take): written directly; no OnDamageChanged, so the
+                // HUD may show the old figure until the next hit.
+                CodeWriter.TryWrite(damageComponent + DamageValueOffset, wanted);
+                CodeWriter.TryRead(damageComponent + DamageValueOffset, out damage);
+                log($"step 7: the engine did not apply it; damage written directly: {Pct(damage)} (HUD not notified)");
+            }
+        }
 
-        s_koTimer?.Mark("register");
+        timer?.Mark("register");
         // 8. The skin on the variant component.
-        ApplySkin(pawn, skin);
-        s_koTimer?.Mark("variant");
+        ApplySkin(pawn, skin, log);
+        timer?.Mark("variant");
 
         // 8b. ONLINE SQUAD TEST: the rest of SpawnPawns' setup (armor, taunts, perks, player buffs, gems, teammates' perks,
         // ring-out VFX), from the pawn's player data; the same calls with the same data on every client.
-        MatchStartSetup(gameState, pawn, "step 8b");
-        s_koTimer?.Mark("setup");
-
-        // 9. The victim's lives, then the original Respawn places it (respawn point, DoRespawn, facing, OnRespawnOccurred).
-        setRespawns(pawn, plan.Lives);
-        respawn(plan.GameMode, pawn);
-        CodeWriter.TryRead(pawn + Mvs.PawnRespawnsRemaining, out int lives);
-        CodeWriter.TryRead(pawn + Mvs.PawnIsDead, out byte dead);
-        Log($"step 9: lives set to {plan.Lives}, original Respawn done; pawn lives {lives} dead {dead}; {State(gameState, pawn, index)}");
-        s_koTimer?.Mark("respawn+place");
-        Log($"swap done: player {index} is now 0x{pawn:X} ({Name(pawn)})");
-        Log($"timing: {s_koTimer}");
-        Sync(gameState, "swap", index, $"{plan.From} -> {plan.To} (pick {plan.Pick})", pawn, $"victim lives {plan.Lives}");
+        MatchStartSetup(gameState, pawn, "step 8b", log);
+        // 8c. The mutators' fighter buffs (Beta Speed's charge dodge and dodge jump cost, Shield HP, Friendly Fire): their world
+        // buffs hand them out once, to the fighters there when the match starts, so the new one gets the victim's.
+        CopyMutatorBuffs(from, pawn, "step 8c", log);
+        timer?.Mark("setup");
+        return pawn;
     }
+
+    /// <summary>An FPfgFixedPoint (32.32) as a damage percentage.</summary>
+    internal static string Pct(long fixedPoint) => $"{fixedPoint / 4294967296.0:0.##}% (0x{fixedPoint:X})";
+
+    // APfgFixedPawn.ComponentCache, UMvsComponentCache.BuffComponent, UMvsBuffComponent.ActiveBuffs (as FriendlyFireHooks);
+    // UMvsBuff.PersistThroughDeath; FMvsBuffCreateData (0x40): BuffClass 0, BuffDuration 8 (FPfgFixedPoint), PersistThroughDeath
+    // 0x10, Stacks 0x14, RemoveBrokenBuffsEvenIfBlocked 0x18, Instigator 0x20, TriggerAbilityCooldown 0x28,
+    // CooldownAbilityIndex 0x2C, Payload 0x30 (FString, left empty).
+    private const int PawnComponentCache = 0x388, ComponentCacheBuff = 0x138, BuffActiveBuffs = 0xF8, BuffPersistThroughDeath = 0x60;
+    private const int BuffCreateDataSize = 0x40;
+    private const long InfiniteBuffDuration = 9223371487098961920L;   // the game's MvsWorldBuff_Shields "Buff Data" duration
+    private const string MutatorBuffPrefix = "MvsBuff_OVS_";
+    private static GameFunction? s_createBuff;
+
+    /// <summary>
+    /// Squad Fight (2026-11-20, Tuggernuts: "when my second character spawned, with beta speed on, i could no longer dodge off
+    /// the stage"): our mutators' world buffs (Beta Speed's movement, Shield HP, Friendly Fire) give every fighter their buff
+    /// once, as the world buff is added (OVS_GiveChargeDodge over GetRegisteredPawns), so a fighter swapped in later had none.
+    /// Every buff of <paramref name="victim"/> that is ours (MvsBuff_OVS_*) and persists through death goes onto
+    /// <paramref name="pawn"/> as the world buffs create it (UMvsBuffComponent::CreateBuff: infinite, persisting, 1 stack),
+    /// unless it already has one. Simulation: called in the swap on every client alike.
+    /// </summary>
+    internal static void CopyMutatorBuffs(nint victim, nint pawn, string step, Action<string>? log = null)
+    {
+        nint from = ReadPointer(ReadPointer(victim + PawnComponentCache) + ComponentCacheBuff);
+        nint to = ReadPointer(ReadPointer(pawn + PawnComponentCache) + ComponentCacheBuff);
+        if (from == 0 || to == 0 || s_finder is not { } finder)
+        {
+            (log ?? Log)($"{step}: buff components 0x{from:X} / 0x{to:X}; mutator buffs NOT copied");
+            return;
+        }
+
+        s_createBuff ??= Reflection.Find(finder, finder.Image, "MvsBuffComponent", "CreateBuff");
+        if (s_createBuff?.Signature.Reflected is not { ParmsSize: >= BuffCreateDataSize } sig)
+        {
+            (log ?? Log)($"{step}: UMvsBuffComponent::CreateBuff not found; mutator buffs NOT copied");
+            return;
+        }
+
+        var have = new HashSet<nint>(ActiveBuffs(to).Select(ClassOf));
+        var copied = new List<string>();
+        Span<byte> parameters = stackalloc byte[sig.ParmsSize];
+        foreach (nint buff in ActiveBuffs(from))
+        {
+            nint cls = ClassOf(buff);
+            string name = Name(cls);
+            if (cls == 0 || !name.StartsWith(MutatorBuffPrefix, StringComparison.Ordinal) || have.Contains(cls)
+                || !CodeWriter.TryRead(buff + BuffPersistThroughDeath, out byte persists) || persists == 0)
+            {
+                continue;
+            }
+
+            parameters.Clear();
+            BitConverter.TryWriteBytes(parameters, (long)cls);
+            BitConverter.TryWriteBytes(parameters[0x08..], InfiniteBuffDuration);
+            parameters[0x10] = 1;
+            BitConverter.TryWriteBytes(parameters[0x14..], 1);
+            BitConverter.TryWriteBytes(parameters[0x2C..], -1);
+            Reflection.Invoke(s_createBuff, to, parameters);
+            have.Add(cls);
+            copied.Add(name);
+        }
+
+        (log ?? Log)($"{step}: mutator buffs from the victim: [{string.Join(", ", copied)}]");
+    }
+
+    private static IEnumerable<nint> ActiveBuffs(nint buffComponent)
+    {
+        nint data = ReadPointer(buffComponent + BuffActiveBuffs);
+        if (data == 0 || !CodeWriter.TryRead(buffComponent + BuffActiveBuffs + 8, out int count)
+            || !CodeWriter.TryRead(buffComponent + BuffActiveBuffs + 12, out int capacity) || count < 0 || count > capacity || count > 256)
+        {
+            yield break;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (ReadPointer(data + i * nint.Size) is var buff and not 0)
+            {
+                yield return buff;
+            }
+        }
+    }
+
+    private static nint ClassOf(nint obj) => ReadPointer(obj + Mvs.ObjectClassPrivate);
+
+    private static nint ReadPointer(nint address) => address != 0 && CodeWriter.TryRead(address, out nint value) ? value : 0;
+
+    private static GameFunction? s_setUsername;
+
+    /// <summary>
+    /// Squad Fight (2026-11-20, Tuggernuts: "when the next character comes alive, its still the first bot name"): a bot's HUD
+    /// name is its fighter's display name, which the HUD (UI_Broker_C) gets once at match start; after a bot's swap it gets
+    /// the new fighter's, UI_Broker_C::SetUsernameForPlayer(int32 Player_Index, const FText& Username) with the CharacterData's
+    /// DisplayName (UHydraSyncedDataAsset +0xA0). The FText goes by value as its bytes: the call copies it (its own
+    /// reference), and ProcessEvent never destroys a caller's parameters. Finding the broker walks the object array, so that
+    /// runs on a pool thread and the call is posted to the game thread. The HUD is each client's own view: no desync.
+    /// </summary>
+    internal static void HudName(int playerIndex, nint character)
+    {
+        ThreadPool.QueueUserWorkItem(static s => HookGuard.Run("SquadHudName", s, static s =>
+        {
+            if (s_finder is not { } finder)
+            {
+                return;
+            }
+
+            nint broker = finder.FindInstanceOfClass(finder.FindClass("UI_Broker_C"));
+            s_setUsername ??= Reflection.Find(finder, finder.Image, "UI_Broker_C", "SetUsernameForPlayer");
+            if (broker == 0 || s_setUsername?.Signature.Reflected is not { } sig
+                // By type (a Blueprint's parameter names have spaces: "Player Index"; 2026-11-20 the names did not match).
+                || sig.Parameters.FirstOrDefault(p => !p.IsReturn && p.Type == "IntProperty") is not { } who
+                || sig.Parameters.FirstOrDefault(p => !p.IsReturn && p.Type == "TextProperty") is not { Size: CharacterDisplayNameSize } name)
+            {
+                string found = s_setUsername?.Signature.Reflected is { } r ? string.Join(", ", r.Parameters.Select(p => $"{p.Type} {p.Name} @{p.Offset} ({p.Size})")) : "none";
+                Log($"HUD name: player {s.Index}: broker 0x{broker:X}, SetUsernameForPlayer parameters [{found}]; the HUD keeps the old name");
+                return;
+            }
+
+            GameThread.Post("SquadHudName", () => HookGuard.Run("SquadHudName", (broker, sig, who, name, s.Index, s.Character), static t =>
+            {
+                if (s_finder is not { } f || !f.IsLiveOf(t.broker, f.FindClass("UI_Broker_C")) || !f.IsLive(t.Character))
+                {
+                    return;
+                }
+
+                Span<byte> parameters = stackalloc byte[t.sig.ParmsSize];
+                parameters.Clear();
+                BitConverter.TryWriteBytes(parameters[t.who.Offset..], t.Index);
+                if (!CodeWriter.TryRead(t.Character + CharacterDisplayName, parameters.Slice(t.name.Offset, CharacterDisplayNameSize)))
+                {
+                    return;
+                }
+
+                Reflection.Invoke(s_setUsername!, t.broker, parameters);
+                Log($"HUD name: player {t.Index} is now {Name(t.Character)}'s display name");
+            }));
+        }), (Index: playerIndex, Character: character), preferLocal: false);
+    }
+
+    private const int CharacterDisplayName = 0xA0;      // UHydraSyncedDataAsset::DisplayName (FText)
+    private const int CharacterDisplayNameSize = 0x18;
 
     /// <summary>ONLINE SQUAD TEST: the simulation's current and latest frame (latest past current while resimulating).</summary>
     internal static (int Frame, int Latest) Frames(nint gameState)
@@ -794,7 +1175,7 @@ public static unsafe class SquadSwap
     /// when every perk is loaded (<see cref="SquadPerks.Resolve"/>, which roots them) and the array's allocation holds them;
     /// otherwise the list is left as it is (the game's perks). Logged.
     /// </summary>
-    private static void WritePerks(nint playerData, IReadOnlyList<string>? perks, string step)
+    private static void WritePerks(nint playerData, IReadOnlyList<string>? perks, string step, Action<string>? log = null)
     {
         if (perks is not { Count: > 0 })
         {
@@ -807,7 +1188,7 @@ public static unsafe class SquadSwap
         CodeWriter.TryRead(playerData + PlayerDataPerks + 12, out int max);
         if (objects == null || array == 0 || max < objects.Length)
         {
-            Log($"{step}: perks [{string.Join(", ", perks)}] NOT written ({(objects == null ? "not all loaded" : $"array 0x{array:X} holds {max}")}); the game's {count} stay");
+            (log ?? Log)($"{step}: perks [{string.Join(", ", perks)}] NOT written ({(objects == null ? "not all loaded" : $"array 0x{array:X} holds {max}")}); the game's {count} stay");
             return;
         }
 
@@ -817,7 +1198,7 @@ public static unsafe class SquadSwap
         }
 
         CodeWriter.TryWrite(playerData + PlayerDataPerks + 8, objects.Length);
-        Log($"{step}: perks [{string.Join(", ", perks)}] written ({count} before)");
+        (log ?? Log)($"{step}: perks [{string.Join(", ", perks)}] written ({count} before)");
     }
 
     /// <summary>
@@ -950,7 +1331,7 @@ public static unsafe class SquadSwap
     /// </summary>
     public static void AfterDisable(nint gameState, nint obj, int playerIndex)
     {
-        if (!s_on || s_registeredByIndex == null)
+        if (!KoSwaps || s_registeredByIndex == null)
         {
             return;
         }
@@ -968,7 +1349,7 @@ public static unsafe class SquadSwap
         if (iface != 0 && CodeWriter.TryRead(gameState + GameStateNetcodeSession, out nint session) && session != 0)
         {
             Log($"disable: buffer 0x{buffer:X} still in PlayerInputBuffers; RegisterInputBuffer(0x{session:X}, 0x{iface:X})");
-            s_registerInputBuffer(session, iface);
+            RegisterInputBuffer(session, iface);
             Log($"disable: rebound; {State(gameState, other, playerIndex)}");
             return;
         }
@@ -1978,18 +2359,63 @@ public static unsafe class SquadSwap
     }
 
     /// <summary>
-    /// APfgFixedGameStateBase::DisableTrackedObject, entry hooked for Hook B: in a Squad Fight match, when <paramref name="obj"/>
+    /// APfgFixedGameStateBase::DisableTrackedObject, entry hooked for Hook B (and Tag Team's): in a Squad Fight match, when <paramref name="obj"/>
     /// is the registered pawn of its player index (read before the original, which unregisters it), <see cref="AfterDisable"/>
     /// runs after the original. Outside such a match it only passes the call through.
     /// </summary>
     [UnmanagedCallersOnly]
     private static void DisableTrackedObject(nint gameState, nint obj)
     {
-        int index = s_on ? HookGuard.Run("SquadSwapDisableIndex", (gameState, obj), static s => RegisteredIndex(s.gameState, s.obj), -1) : -1;
+        // Tag Team (2026-11-20): Hook B also for the pawns a Tag Team KO swap retired or spawned (the KO swap's input
+        // pairing is the same as Squad Fight's); a tag's own disables stay TagSwap's, below.
+        bool koHook = s_on || (TagSwap.Active && s_tagKoPawns.Contains(obj));
+        int index = koHook ? HookGuard.Run("SquadSwapDisableIndex", (gameState, obj), static s => RegisteredIndex(s.gameState, s.obj), -1) : -1;
         s_disable(gameState, obj);
         if (index >= 0)
         {
             HookGuard.Run("SquadSwapDisable", (gameState, obj, index), static s => AfterDisable(s.gameState, s.obj, s.index));
+        }
+
+        // Tag Team (2026-11-20): Hook B for tags (any object; it returns at once unless obj is one side of a tag). The KO
+        // swap's own Hook B above is off in a Tag Team match (no Squad Fight world buff).
+        if (TagSwap.Active)
+        {
+            HookGuard.Run("TagSwapDisable", (gameState, obj), static s => TagSwap.AfterDisable(s.gameState, s.obj));
+        }
+    }
+
+    /// <summary>Tag Team (2026-11-20): GetRegisteredPawnByPlayerIndex(GS, index), 0 before Apply.</summary>
+    internal static nint RegisteredPawn(nint gameState, int index) =>
+        s_registeredByIndex != null && index is >= 0 and < 16 ? s_registeredByIndex(gameState, index) : 0;
+
+    /// <summary>
+    /// Tag Team (2026-11-20): UPfgNetcodeSession::RegisterInputBuffer(session, iface). On Epic, where it is inlined, its three
+    /// steps: the interface's player index, the session's player entry for it (found or added), the interface in the entry.
+    /// </summary>
+    internal static void RegisterInputBuffer(nint session, nint iface)
+    {
+        if (session == 0 || iface == 0)
+        {
+            return;
+        }
+
+        if (s_registerInputBuffer != null)
+        {
+            s_registerInputBuffer(session, iface);
+            return;
+        }
+
+        if (s_sessionPlayerFor == null || !CodeWriter.TryRead(iface, out nint vtable)
+            || !CodeWriter.TryRead(vtable + InputInterfacePlayerIndexSlot, out nint getPlayerIndex) || getPlayerIndex == 0)
+        {
+            return;
+        }
+
+        int index = ((delegate* unmanaged<nint, int>)getPlayerIndex)(iface);
+        nint entry = s_sessionPlayerFor(session, index);
+        if (entry != 0)
+        {
+            *(nint*)(entry + SessionPlayerInput) = iface;
         }
     }
 
@@ -2024,15 +2450,16 @@ public static unsafe class SquadSwap
         obj == 0 ? "-" : CodeWriter.TryRead(obj + Mvs.ObjectNamePrivate, out FName name) ? s_finder?.Names.ToString(name) ?? $"#{name.Index}" : "?";
 
     /// <summary>The 600-entry input ring and the last polled frame of one input component copied into another.</summary>
-    private static void CopyRing(nint from, nint to, int frame, string step)
+    internal static void CopyRing(nint from, nint to, int frame, string step, Action<string>? log = null)
     {
+        log ??= Log;
         CodeWriter.TryRead(from + InputRing, out nint source);
         CodeWriter.TryRead(from + InputRing + 8, out int sourceCount);
         CodeWriter.TryRead(to + InputRing, out nint target);
         CodeWriter.TryRead(to + InputRing + 8, out int targetCount);
         if (source == 0 || target == 0 || sourceCount != RingSize || targetCount != RingSize)
         {
-            Log($"{step}: ring NOT copied: 0x{source:X} ({sourceCount}) -> 0x{target:X} ({targetCount})");
+            log($"{step}: ring NOT copied: 0x{source:X} ({sourceCount}) -> 0x{target:X} ({targetCount})");
             return;
         }
 
@@ -2058,7 +2485,7 @@ public static unsafe class SquadSwap
         }
 
         int at = Math.Max(frame, 1);
-        Log($"{step}: ring 0x{from:X} -> 0x{to:X} {(written ? "copied" : "WRITE FAILED")}, {differing} of {RingSize} entries differed; "
+        log($"{step}: ring 0x{from:X} -> 0x{to:X} {(written ? "copied" : "WRITE FAILED")}, {differing} of {RingSize} entries differed; "
             + $"ring[f {at}] 0x{a[at % RingSize]:X8} [f-1] 0x{a[(at - 1) % RingSize]:X8} [f+1] 0x{a[(at + 1) % RingSize]:X8} [f+2] 0x{a[(at + 2) % RingSize]:X8}; last polled {sourcePolled} (target had {targetPolled})");
     }
 
@@ -2080,8 +2507,8 @@ public static unsafe class SquadSwap
         return true;
     }
 
-    /// <summary>Per-step wall-clock timing of a KO swap: each Mark is the time since the previous.</summary>
-    private sealed class SwapTimer
+    /// <summary>Per-step wall-clock timing of a KO swap or a tag: each Mark is the time since the previous.</summary>
+    internal sealed class SwapTimer
     {
         private readonly System.Diagnostics.Stopwatch _watch = System.Diagnostics.Stopwatch.StartNew();
         private readonly List<string> _parts = [];
