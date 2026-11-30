@@ -49,7 +49,7 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
     private readonly HashSet<string> _logged = [];
 
     // OVS_SetStatus's inputs by name, lowercased (the engine may keep another spelling: Update), ints and bools apart.
-    private sealed record Status(IReadOnlyDictionary<string, int> Numbers, IReadOnlyDictionary<string, bool> Flags);
+    internal sealed record Status(IReadOnlyDictionary<string, int> Numbers, IReadOnlyDictionary<string, bool> Flags);
 
     /// <summary>Starts the fetch-and-update thread.</summary>
     public void Start()
@@ -122,11 +122,14 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
 
     // The panel's inputs from the feed: each queue's searching and playing (a server without "playing" leaves them 0), the event
     // slot FFA while its queue is open, else 2v2 Testing Grounds (during Twosday neither, nor 1v1 Testing Grounds).
-    private static Status StatusOf(JsonElement root)
+    // Friendly Fire (2026-11-13: 2v2 Testing Grounds renamed, open every day beside FFA): its own column (queueff, playingff,
+    // ffopen) while both are open, so the event column stays FFA's; a panel without those inputs ignores them.
+    internal static Status StatusOf(JsonElement root)
     {
         int Count(string list, string queue) => root.TryGetProperty(list, out var s) && s.TryGetProperty(queue, out var n) && n.TryGetInt32(out int v) ? v : 0;
         bool Flag(string name) => root.TryGetProperty(name, out var f) && f.ValueKind == JsonValueKind.True;
         bool ffaOpen = Flag("ffaOpen");
+        bool friendlyFireOpen = Flag("testingGrounds2v2Open");
         string eventQueue = ffaOpen ? "FFA" : "2v2 Testing Grounds";
         var numbers = new Dictionary<string, int>
         {
@@ -146,6 +149,8 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
             ["playingevent"] = Count("playing", eventQueue),
             ["queuearena"] = Count("searching", "Arena"),
             ["playingarena"] = Count("playing", "Arena"),
+            ["queueff"] = Count("searching", "2v2 Testing Grounds"),
+            ["playingff"] = Count("playing", "2v2 Testing Grounds"),
         };
         var flags = new Dictionary<string, bool>
         {
@@ -156,6 +161,7 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
             ["rankedopen"] = Flag("rankedOpen"),
             ["arenaopen"] = Flag("arenaOpen"),
             ["twosday"] = Flag("twosday"),
+            ["ffopen"] = ffaOpen && friendlyFireOpen,
         };
         return new Status(numbers, flags);
     }
