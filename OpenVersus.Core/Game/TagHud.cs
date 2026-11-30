@@ -284,13 +284,19 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
         {
             switch (p.Name.ToLowerInvariant())
             {
-                case "slot": BitConverter.TryWriteBytes(parameters[p.Offset..], slot); break;
-                case "portrait": portrait.AsSpan(0, Math.Min(portrait.Length, p.Size)).CopyTo(parameters[p.Offset..]); break;
+                case "slot":
+                    BitConverter.TryWriteBytes(parameters[p.Offset..], slot);
+                    break;
+                case "portrait":
+                    portrait.AsSpan(0, Math.Min(portrait.Length, p.Size)).CopyTo(parameters[p.Offset..]);
+                    break;
                 case "name":
                     var text = FStringOf(name);
                     MemoryMarshal.Write(parameters[p.Offset..], in text);
                     break;
-                case "damagepercent": BitConverter.TryWriteBytes(parameters[p.Offset..], percent); break;
+                case "damagepercent":
+                    BitConverter.TryWriteBytes(parameters[p.Offset..], percent);
+                    break;
             }
         }
 
@@ -307,7 +313,9 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
         {
             switch (p.Name.ToLowerInvariant())
             {
-                case "slot": BitConverter.TryWriteBytes(parameters[p.Offset..], slot); break;
+                case "slot":
+                    BitConverter.TryWriteBytes(parameters[p.Offset..], slot);
+                    break;
                 case "fraction":
                     if (p.Size >= 8)
                     {
@@ -319,7 +327,9 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
                     }
 
                     break;
-                case "ready": parameters[p.Offset] = (byte)(ready ? 1 : 0); break;
+                case "ready":
+                    parameters[p.Offset] = (byte)(ready ? 1 : 0);
+                    break;
             }
         }
 
@@ -340,8 +350,12 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
         {
             switch (p.Name.ToLowerInvariant())
             {
-                case "slot": BitConverter.TryWriteBytes(parameters[p.Offset..], slot); break;
-                case "available": parameters[p.Offset] = (byte)(available ? 1 : 0); break;
+                case "slot":
+                    BitConverter.TryWriteBytes(parameters[p.Offset..], slot);
+                    break;
+                case "available":
+                    parameters[p.Offset] = (byte)(available ? 1 : 0);
+                    break;
             }
         }
 
@@ -365,8 +379,12 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
         {
             switch (p.Name.ToLowerInvariant())
             {
-                case "slot": BitConverter.TryWriteBytes(parameters[p.Offset..], slot); break;
-                case "visible": parameters[p.Offset] = (byte)(visible ? 1 : 0); break;
+                case "slot":
+                    BitConverter.TryWriteBytes(parameters[p.Offset..], slot);
+                    break;
+                case "visible":
+                    parameters[p.Offset] = (byte)(visible ? 1 : 0);
+                    break;
             }
         }
 
