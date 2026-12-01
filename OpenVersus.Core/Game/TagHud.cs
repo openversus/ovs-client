@@ -8,12 +8,14 @@ namespace OpenVersus.Game;
 /// <summary>
 /// TAG TEAM: Tag Team's HUD (Tuggernuts 2026-10-29, Street Fighter style; ported onto Squad Fight's client 2026-11-20). In a Tag
 /// Team match (<see cref="TagSwap.Active"/>), the OVS Experimental pak's WBP_OVS_TagHud goes on the viewport over the game's own
-/// HUD: for the local human (online too: their strip only; a bot never tags and gets no strip), a strip with the benched
+/// HUD: for each human (a bot never tags and gets no strip), a strip with the benched
 /// partner's portrait, name and damage and the tag cooldown bar, flashing READY when a tag is allowed. Built as
 /// <see cref="SquadPicker"/> is (the class loaded from the pak, created, put on screen, fed through its functions by parameter
 /// name). Everything that needs an object search (the class, its functions, the engine functions, the portraits and names)
 /// is done once at match start, on the loading screen (<see cref="MatchStart"/>); the updates, a few times a second on the
 /// game thread, read only TagSwap's state and call the widget. Anything that fails leaves the HUD off and is logged once.
+/// Online (2026-11-30, Tuggernuts: "exactly like mine, but on the other person's side") every human gets their strip: the
+/// widget's strip is the player index, so each player's sits on their own side.
 /// </summary>
 public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger log)
 {
@@ -39,7 +41,7 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
     private nint _widget;
     private nint _widgetLibrary;
     private GameFunction? _setPartner, _setCooldown, _setVisible, _setBurst, _create, _addToViewport, _isInViewport, _removeFromParent;
-    private readonly Dictionary<int, (byte[] Portrait, string Name)> _art = [];
+    private readonly Dictionary<(int Player, int Slot), (byte[] Portrait, string Name)> _art = [];
     private readonly Dictionary<string, nint> _strings = [];
     private readonly bool[] _visible = new bool[Strips];
     private readonly string[] _partnerShown = new string[Strips];
@@ -91,12 +93,13 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
     /// <summary>
     /// From TagSwap.StartMatch (game thread, the loading screen) in a Tag Team match: the widget class (loaded and rooted, so
     /// later matches reuse it), its functions, the engine functions and each pick's portrait and name. The object searches
-    /// these need happen here, never in an update.
+    /// these need happen here, never in an update. <paramref name="squads"/>: the squads of the players that get a strip, by
+    /// player index (TagSwap.SquadOf's order, which TryHudSide's partner slot counts in).
     /// </summary>
-    internal static void MatchStart(IReadOnlyList<SquadPicker.Fighter> squad) =>
-        Hooking.HookGuard.Run("TagHudMatchStart", squad, static s => s_current?.Prepare(s));
+    internal static void MatchStart(IReadOnlyDictionary<int, IReadOnlyList<SquadPicker.MatchPick>> squads) =>
+        Hooking.HookGuard.Run("TagHudMatchStart", squads, static s => s_current?.Prepare(s));
 
-    private void Prepare(IReadOnlyList<SquadPicker.Fighter> squad)
+    private void Prepare(IReadOnlyDictionary<int, IReadOnlyList<SquadPicker.MatchPick>> squads)
     {
         long started = Environment.TickCount64;
         _widget = 0;
@@ -141,22 +144,28 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
             _ready = true;
         }
 
-        // Each pick's character-select portrait (a soft pointer by path only, as SquadPicker builds it) and display name.
+        // Each pick's character-select portrait (a soft pointer by path only, as SquadPicker builds it) and display name, by
+        // player and squad slot.
         _art.Clear();
         var displayName = Reflection.Find(finder, image, "CharacterData", "GetRewardDisplayName");
-        for (int slot = 0; slot < squad.Count; slot++)
+        foreach (var (player, squad) in squads)
         {
-            var (character, _) = SquadSwap.LoadFighter(squad[slot].AssetPath);
-            var portrait = new byte[SoftPtrSize];
-            if (character != 0)
+            for (int slot = 0; slot < squad.Count; slot++)
             {
-                finder.Memory.TryRead(character + CharacterSelectPortrait + SoftPtrAssetPath, portrait.AsSpan(SoftPtrAssetPath, SoftPtrAssetPathSize));
-            }
+                var (character, _) = SquadSwap.LoadFighter(squad[slot].AssetPath);
+                var portrait = new byte[SoftPtrSize];
+                if (character != 0)
+                {
+                    finder.Memory.TryRead(character + CharacterSelectPortrait + SoftPtrAssetPath, portrait.AsSpan(SoftPtrAssetPath, SoftPtrAssetPathSize));
+                }
 
-            _art[slot] = (portrait, (character != 0 ? DisplayName(displayName, character) : null) ?? squad[slot].Slug);
+                _art[(player, slot)] = (portrait, (character != 0 ? DisplayName(displayName, character) : null) ?? squad[slot].Slug);
+            }
         }
 
-        log.Info($"[TagHud] match start: ready {_ready}, class 0x{_class:X}, picks [{string.Join(", ", _art.OrderBy(a => a.Key).Select(a => a.Value.Name))}] in {Environment.TickCount64 - started} ms");
+        string picks = string.Join("; ", _art.GroupBy(a => a.Key.Player).OrderBy(g => g.Key)
+            .Select(g => $"player {g.Key} [{string.Join(", ", g.OrderBy(a => a.Key.Slot).Select(a => a.Value.Name))}]"));
+        log.Info($"[TagHud] match start: ready {_ready}, class 0x{_class:X}, {picks} in {Environment.TickCount64 - started} ms");
     }
 
     // Game thread, every 100 ms while a Tag Team match runs (and once after it, to take the widget down).
@@ -196,7 +205,7 @@ public sealed unsafe class TagHud(ObjectFinder finder, GameImage image, ILogger 
 
             int percent = (int)Math.Round(side.PartnerDamage / 4294967296.0);
             string shown = $"{side.PartnerSlot}|{percent}";
-            if (_partnerShown[strip] != shown && _art.TryGetValue(side.PartnerSlot, out var art))
+            if (_partnerShown[strip] != shown && _art.TryGetValue((strip, side.PartnerSlot), out var art))
             {
                 _partnerShown[strip] = shown;
                 SetPartner(strip, art.Portrait, art.Name, percent);

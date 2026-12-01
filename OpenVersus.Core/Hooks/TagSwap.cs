@@ -154,9 +154,18 @@ public static unsafe class TagSwap
     private static bool s_busy;
     /// <summary>
     /// A tag pressed and allowed, swapping at <see cref="TagDelayFrames"/> after its press frame, by player. Dropped when that
-    /// fighter ticks a frame before the press (a rollback past it: a resimulated press sets it again).
+    /// fighter ticks a frame before the press (a rollback past it: a resimulated press sets it again). Kept after the swap
+    /// (<see cref="PendingTag.Swapped"/>) for <see cref="PendingKeepFrames"/>: a rollback to a frame after the press undoes the
+    /// tag and its resimulation never sees the press again, so the tagged-out fighter, back in play, ticking at or past the swap
+    /// frame swaps again from it (review of the Dec 1 PR: dropped at the swap, that client kept the old fighter and desynced).
     /// </summary>
-    private sealed record PendingTag(nint Pawn, int PressFrame, bool Rescue);
+    private sealed record PendingTag(nint Pawn, int PressFrame, bool Rescue, bool Swapped = false);
+
+    /// <summary>How long after its swap frame a tag is kept for a rollback to redo: well past any rollback, under the cooldown.</summary>
+    private const int PendingKeepFrames = 120;
+
+    /// <summary>Set by <see cref="Swap"/> when the new fighter is in (step 11): the pending tag's swap went through.</summary>
+    private static bool s_swapDone;
     private static readonly Dictionary<int, PendingTag> s_pendingTag = [];
     private static long s_tagStarted;
     private static nint s_loggedGameState;
@@ -335,7 +344,18 @@ public static unsafe class TagSwap
         s_active = true;
         s_multi = humans > 1;
         s_fighterClass = finder.FindClass("MvsFixedCharacter");
-        TagHud.MatchStart(squad); // the HUD's class, functions and portraits, on the loading screen
+        // The HUD's class, functions and portraits, on the loading screen: every human's squad with several (each gets a strip on
+        // their own side, 2026-11-30, Tuggernuts: "exactly like mine, but on the other person's side"), else the local player's.
+        var hudSquads = new Dictionary<int, IReadOnlyList<SquadPicker.MatchPick>>();
+        foreach (int player in s_multi ? new[] { 0, 1 } : [localIndex])
+        {
+            if (player is 0 or 1 && SquadOf(player) is { Count: >= 2 } hudSquad)
+            {
+                hudSquads[player] = hudSquad;
+            }
+        }
+
+        TagHud.MatchStart(hudSquads);
         SwapFx.MatchStart(finder, s_log);   // the tag's pop and sound (2026-11-20, Tuggernuts: "Item spawn pop")
         // Break (2026-11-20): the recharge runs for every player, online too (its state is per simulated frame). The rescue tag
         // stays one human only: its pending burst (s_burstFrame) is C# state a rollback does not undo.
@@ -409,17 +429,41 @@ public static unsafe class TagSwap
         SwapFx.AfterTick(pawn, frame);   // a tagged-in fighter hidden for its first frames (its spawn pose) shown again
         // A pending tag: dropped on a rollback before its press, swapped TagDelayFrames after it (simulation frames only, so every
         // simulation of a frame does alike).
-        if (s_pendingTag.TryGetValue(index, out var due) && due.Pawn == pawn)
+        // After its swap it is kept (Swapped) so a rollback that undoes the tag redoes it: the tagged-out fighter is retired (no
+        // tick of it swaps) until a rollback brings it back, and then its tick at or past the swap frame swaps again.
+        if (s_pendingTag.TryGetValue(index, out var due))
         {
-            if (frame < due.PressFrame)
+            if (due.Pawn != pawn)
+            {
+                if (due.Swapped && frame > due.PressFrame + TagDelayFrames + PendingKeepFrames)
+                {
+                    s_pendingTag.Remove(index);
+                }
+            }
+            else if (frame < due.PressFrame)
             {
                 s_pendingTag.Remove(index);
                 Log($"pending tag: f {frame} is before its press (f {due.PressFrame}): dropped (a resimulated press sets it again)");
             }
-            else if (frame >= due.PressFrame + TagDelayFrames)
+            else if (frame >= due.PressFrame + TagDelayFrames && !(due.Swapped && Retired(pawn)))
             {
-                s_pendingTag.Remove(index);
+                if (due.Swapped)
+                {
+                    Log($"pending tag: f {frame}{(latest > frame ? " RESIM" : "")} 0x{pawn:X} is back in play after its tag (pressed f {due.PressFrame}): a rollback undid it; swapping again");
+                }
+
+                s_swapDone = false;
                 Tag(gameState, component, pawn, index, frame, latest > frame, due.Rescue, swapNow: true);
+                // Refused at its swap frame (KO'd, grabbed, no one to tag to): dropped, tried once as before; done: kept for a rollback.
+                if (s_swapDone)
+                {
+                    s_pendingTag[index] = due with { Swapped = true };
+                }
+                else
+                {
+                    s_pendingTag.Remove(index);
+                }
+
                 return;
             }
         }
@@ -483,6 +527,11 @@ public static unsafe class TagSwap
     /// the simulation, as a press would, but ignoring the cooldown (and knockback, since a burst comes out of hitstun). The
     /// caller must be in the simulation (a fixed tick), like the press path. One human only.
     /// </summary>
+    /// <summary>A fighter out of play: tagged out (disabled) or destroyed, as <see cref="Tag"/> refuses it ("already retired").</summary>
+    private static bool Retired(nint pawn) =>
+        (CodeWriter.TryRead(pawn + SquadSwap.PawnAlreadyDestroyed, out byte destroyed) && destroyed != 0)
+        || (CodeWriter.TryRead(pawn + SquadSwap.ObjectPfgDisabled, out byte disabled) && disabled != 0);
+
     private static void TagFromBurst(nint pawn, int frame)
     {
         if (!s_active || s_multi || s_busy || !s_inputOf.TryGetValue(pawn, out nint component)
@@ -748,6 +797,7 @@ public static unsafe class TagSwap
         }
 
         s_pawns[pawn] = new TagPawn(next, frame, old, newComponent, benched, oldRecord?.Out ?? []);
+        s_swapDone = true;
         s_slotOf.Remove(pawn);
         s_burstBuff.Remove(pawn);   // a new object at a reused address starts clean
         s_burstFirstLook.Remove(pawn);
@@ -1357,8 +1407,8 @@ public static unsafe class TagSwap
         side = default;
         var squad = SquadOf(index);
         nint pawn = index is 0 or 1 ? s_activePawn[index] : 0;
-        // With several humans the HUD keeps its one strip, the local player's (its portraits are theirs).
-        if (!s_active || pawn == 0 || squad.Count < 2 || (s_multi && index != SquadSwap.LocalPlayerIndex))
+        // Every human's strip (with several, the other player's too, on their side); a bot's fighter is never s_activePawn.
+        if (!s_active || pawn == 0 || squad.Count < 2)
         {
             return false;
         }
