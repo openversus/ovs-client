@@ -189,6 +189,13 @@ public static unsafe class StockRulesHooks
             return;
         }
 
+        // Squad Fight: a Squad Fight match swaps the fighter here; the gateways are passed so the swap runs the original itself.
+        // Tag Team (2026-11-20): its KO brings the partner in for good, through the same swap.
+        if (SquadSwap.KoSwaps && HookGuard.Run("SquadSwapRespawn", (gameMode, victim), static s => SquadSwap.Respawn(s.gameMode, s.victim, s_respawn, s_setRespawnsRemaining), false))
+        {
+            return;
+        }
+
         s_respawn(gameMode, victim);
     }
 
@@ -229,6 +236,8 @@ public static unsafe class StockRulesHooks
             s_match = settings != null ? StartMatch(finder, settings) : null;
             FriendlyFireHooks.StartMatch(finder, gameMode, settings);
             GameSpeedHooks.StartMatch(finder, gameMode, settings);
+            SquadSwap.StartMatch(finder, settings);
+            TagSwap.StartMatch(finder, settings);   // Tag Team (2026-11-20): after SquadSwap, whose squads it tags with
             s_endBlockLogged = false;
             if (s_match != null)
             {
@@ -437,6 +446,33 @@ public static unsafe class StockRulesHooks
     }
 
     /// <summary>
+    /// Squad Fight (2026-11-20, Tuggernuts: "the camera stays where he died"): the fighter a swap retired is kept disabled, as
+    /// an eliminated one is here, so it goes off the camera the same way and <see cref="GuardCamera"/> keeps it (and what it
+    /// left framed) off. A rollback that undoes the KO gives it lives again, and the guard puts it back.
+    /// </summary>
+    internal static void KeepOffCamera(nint pawn) => TakeOffCamera(pawn);
+
+    /// <summary>
+    /// Tag Team (2026-11-20): a fighter tagged in is on the camera, even when its pawn's address is one the off-camera set
+    /// still holds (a pawn a rollback threw away, its memory reused). <see cref="OnRegisterCharacter"/> does the same only in
+    /// matches with stock rules.
+    /// </summary>
+    internal static void PutBackOnCamera(nint pawn)
+    {
+        bool wasOff;
+        lock (s_offCamera)
+        {
+            wasOff = s_offCamera.Remove(pawn);
+        }
+
+        if (wasOff)
+        {
+            MatchRulesLog.Line("tag: a fighter tagged in was in the off-camera set; back on the camera");
+            SetOnCamera(pawn, on: true);
+        }
+    }
+
+    /// <summary>
     /// Keeps the fighters out of lives off the camera for the rest of the match: twice a second, one that is framed again is
     /// taken off again. Testers saw the camera zoom in on an eliminated Iron Giant (after Rage Mode, on the live server); it
     /// never happened on a LAN, where the camera log showed him off for good: something (most likely a rollback over his
@@ -496,8 +532,11 @@ public static unsafe class StockRulesHooks
                                 continue;
                             }
 
-                            // A death a rollback undid: the fighter has lives again, so it goes back on the camera.
-                            if (TryReadInt(pawn + Mvs.PawnRespawnsRemaining, out int respawns) && respawns > 0)
+                            // A death a rollback undid: the fighter has lives again, so it goes back on the camera. Tag Team
+                            // (2026-11-20): a fighter tagged out keeps its lives but is disabled; it goes back only when it is
+                            // enabled again (a rollback that undid the tag).
+                            if (TryReadInt(pawn + Mvs.PawnRespawnsRemaining, out int respawns) && respawns > 0
+                                && CodeWriter.TryRead(pawn + SquadSwap.ObjectPfgDisabled, out byte disabled) && disabled == 0)
                             {
                                 lock (s_offCamera)
                                 {
@@ -598,7 +637,9 @@ public static unsafe class StockRulesHooks
     /// it), as destroying it did: otherwise the camera keeps zooming out to frame where it died.
     /// Finding the camera walks the object array, so that runs on a pool thread (cached per match)
     /// and only the call is posted to the game thread. The camera is each client's own view, not
-    /// gameplay, so this cannot desync.
+    /// gameplay, so this cannot desync. Tag Team (2026-11-20): the call made is the one the off-camera set says when it runs
+    /// (<paramref name="on"/> is what the caller asked, for the log only): a tag and a rollback undoing it in one frame ask
+    /// off and on for the same fighter, and the two pool items can run in either order.
     /// </summary>
     private static void SetOnCamera(nint pawn, bool on)
     {
@@ -606,7 +647,21 @@ public static unsafe class StockRulesHooks
         {
             if (FindCamera(s.GameMode) is { } camera)
             {
-                GameThread.Post("StocksCamera", () => HookGuard.Run("StocksCamera", (camera, s.Pawn, s.On), static t => CallCamera(t.camera, t.Pawn, t.On)));
+                GameThread.Post("StocksCamera", () => HookGuard.Run("StocksCamera", (camera, s.Pawn, s.On), static t =>
+                {
+                    bool off;
+                    lock (s_offCamera)
+                    {
+                        off = s_offCamera.Contains(t.Pawn);
+                    }
+
+                    if (off == t.On)
+                    {
+                        s_log?.Debug($"[Stocks] camera: asked {(t.On ? "on" : "off")}, the off-camera set now says {(off ? "off" : "on")}");
+                    }
+
+                    CallCamera(t.camera, t.Pawn, on: !off);
+                }));
             }
         }), (Pawn: pawn, On: on, GameMode: s_gameMode), preferLocal: false);
     }
