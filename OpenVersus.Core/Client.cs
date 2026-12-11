@@ -281,6 +281,7 @@ public sealed class Client
         StockRulesHooks.Attach(Objects);
         SquadSwap.Attach(Objects);
         TagSwap.Attach(Objects);
+        LabRandomFighter.Attach(Objects);
         StartBackgroundWork();
         return true;
     }
@@ -633,6 +634,7 @@ public sealed class Client
             Apply("Match point", c, MatchPointHooks.Apply);   // 2026-11-20: no "match point" announcer line from our swaps and tags
             GameSpeedHooks.Attach(Log, Settings.LabGameSpeedPercent);
             Status.CreatorCredits = Apply("Creator Credits", c, CreatorCreditHooks.Apply);
+            Status.LabRandomFighter = Apply("Lab Random Fighter", c, LabRandomFighter.Apply);
         }
 
         // CloseForUpdate uses it to close the game the engine's way; a quit the game asks for itself is reported to the server.
