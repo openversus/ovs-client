@@ -49,7 +49,7 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
     private readonly HashSet<string> _logged = [];
 
     // OVS_SetStatus's inputs by name, lowercased (the engine may keep another spelling: Update), ints and bools apart.
-    private sealed record Status(IReadOnlyDictionary<string, int> Numbers, IReadOnlyDictionary<string, bool> Flags);
+    internal sealed record Status(IReadOnlyDictionary<string, int> Numbers, IReadOnlyDictionary<string, bool> Flags);
 
     /// <summary>Starts the fetch-and-update thread.</summary>
     public void Start()
@@ -122,11 +122,14 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
 
     // The panel's inputs from the feed: each queue's searching and playing (a server without "playing" leaves them 0), the event
     // slot FFA while its queue is open, else 2v2 Testing Grounds (during Twosday neither, nor 1v1 Testing Grounds).
-    private static Status StatusOf(JsonElement root)
+    // Friendly Fire (2026-11-13: 2v2 Testing Grounds renamed, open every day beside FFA): its own column (queueff, playingff,
+    // ffopen) while both are open, so the event column stays FFA's; a panel without those inputs ignores them.
+    internal static Status StatusOf(JsonElement root)
     {
         int Count(string list, string queue) => root.TryGetProperty(list, out var s) && s.TryGetProperty(queue, out var n) && n.TryGetInt32(out int v) ? v : 0;
         bool Flag(string name) => root.TryGetProperty(name, out var f) && f.ValueKind == JsonValueKind.True;
         bool ffaOpen = Flag("ffaOpen");
+        bool friendlyFireOpen = Flag("testingGrounds2v2Open");
         string eventQueue = ffaOpen ? "FFA" : "2v2 Testing Grounds";
         var numbers = new Dictionary<string, int>
         {
@@ -137,18 +140,28 @@ public sealed unsafe class ServerStatusPanel(string serverUrl, IHttpTransport ht
             ["playing2v2"] = Count("playing", "2v2"),
             ["queuetg1"] = Count("searching", "1v1 Testing Grounds"),
             ["playingtg1"] = Count("playing", "1v1 Testing Grounds"),
+            // The ranked queues (2026-11-06: ranked 1v1 and 2v2 are the rated queues; 1v1 and 2v2 the normal ones).
+            ["queueranked1"] = Count("searching", "Ranked 1v1"),
+            ["playingranked1"] = Count("playing", "Ranked 1v1"),
+            ["queueranked2"] = Count("searching", "Ranked 2v2"),
+            ["playingranked2"] = Count("playing", "Ranked 2v2"),
             ["queueevent"] = Count("searching", eventQueue),
             ["playingevent"] = Count("playing", eventQueue),
             ["queuearena"] = Count("searching", "Arena"),
             ["playingarena"] = Count("playing", "Arena"),
+            ["queueff"] = Count("searching", "2v2 Testing Grounds"),
+            ["playingff"] = Count("playing", "2v2 Testing Grounds"),
         };
         var flags = new Dictionary<string, bool>
         {
             ["eventisffa"] = ffaOpen,
             ["eventopen"] = ffaOpen || Flag("testingGrounds2v2Open"),
             ["tg1open"] = Flag("testingGroundsOpen"),
+            // A server before the ranked queues sends no rankedOpen: the columns stay off then.
+            ["rankedopen"] = Flag("rankedOpen"),
             ["arenaopen"] = Flag("arenaOpen"),
             ["twosday"] = Flag("twosday"),
+            ["ffopen"] = ffaOpen && friendlyFireOpen,
         };
         return new Status(numbers, flags);
     }
