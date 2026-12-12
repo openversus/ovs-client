@@ -101,6 +101,23 @@ internal static class DefaultConfig
             closes with it. When the server runs a match on the players' own machines instead of
             on a server, the game connects to this node. Without it, those matches can't be played.
             """,
+        [Settings.Rows.InputDelayControl] = """
+            TL;DR: Keeps a short lag spike from raising your input delay for the rest of the match.
+
+            The game raises its input delay when your ping goes up and never lowers it again. With this on,
+            the game sees your ping smoothed over the last few seconds, so a brief spike does not raise the
+            delay, and the delay comes back down one step at a time once your ping has settled.
+
+            This and the InputDelay settings below are the same for every player, so the mod always uses
+            the values shown here; changing them in this file does nothing.
+            """,
+        [Settings.Rows.InputDelayWindowFrames] = "How many frames (60 a second) of ping the smoothed ping is the median of.",
+        [Settings.Rows.InputDelayOutlierSteps] = "A ping that would raise the delay by this many steps or more at once counts as a spike.",
+        [Settings.Rows.InputDelayOutlierHoldFrames] = "For how many frames a spike is left out of the smoothed ping before it counts.",
+        [Settings.Rows.InputDelayLowerMarginMs] = "Milliseconds added to the smoothed ping before deciding a lower delay would do, so a ping on the edge does not flap.",
+        [Settings.Rows.InputDelayLowerAfterFrames] = "How many frames in a row a lower delay must do before the delay is lowered.",
+        [Settings.Rows.InputDelayLowerStepFrames] = "How many more frames each further step down needs.",
+        [Settings.Rows.InputDelayFloor] = "The delay is never lowered below this.",
         [Settings.Rows.P2PRegistry] = """
             TL;DR: Where the rollback node finds the other player for a match run between players. Leave it.
 

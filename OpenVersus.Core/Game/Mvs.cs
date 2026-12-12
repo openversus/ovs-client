@@ -30,11 +30,39 @@ public static class Mvs
     public const int SessionState = 0x5F1;
     /// <summary>int32: the local player's index; -1 until the session is given one.</summary>
     public const int SessionPlayerIndex = 0x620;
+    /// <summary>
+    /// Pointer to the session's per-player input records (<see cref="SessionInputRecordStride"/> bytes each); the count is at
+    /// <see cref="SessionInputRecordCount"/>. Read from the input capture (0x14125fa70) and the input delay rule
+    /// (0x14125fc60) on 2026-12-11.
+    /// </summary>
+    public const int SessionInputRecords = 0x610;
+    /// <summary>int32: how many input records <see cref="SessionInputRecords"/> holds.</summary>
+    public const int SessionInputRecordCount = 0x618;
+    /// <summary>The size of one input record.</summary>
+    public const int SessionInputRecordStride = 0x28;
+    /// <summary>int32, in an input record: the player index.</summary>
+    public const int InputRecordPlayerIndex = 0x00;
+    /// <summary>uint32, in an input record: the last frame the server has echoed for the slot. The capture writes a frame only past it (an unsigned compare).</summary>
+    public const int InputRecordLastEchoedFrame = 0x04;
+    /// <summary>Pointer, in an input record: the int32 input words, indexed by frame.</summary>
+    public const int InputRecordInputs = 0x10;
+    /// <summary>int32, in an input record: how many frames <see cref="InputRecordInputs"/> holds.</summary>
+    public const int InputRecordCapacity = 0x18;
+    /// <summary>Pointer, in an input record: the player's IPfgRollbackInputBufferInterface; null possible.</summary>
+    public const int InputRecordInterface = 0x20;
+    /// <summary>The input interface's vtable slot that returns its control type (<c>uint8 f(iface*)</c>): 1 local, 2 remote, 3 bot.</summary>
+    public const int InputInterfaceControlTypeSlot = 0x78;
+    /// <summary><see cref="InputInterfaceControlTypeSlot"/>'s answer for the local player.</summary>
+    public const byte ControlTypeLocal = 1;
     /// <summary>int32: the input delay. Constructed as 2; the game raises it from the reported ping and never lowers it.</summary>
     public const int SessionInputDelay = 0x628;
+    /// <summary>int32: an increase of the input delay the rule has queued; the capture adds it to <see cref="SessionInputDelay"/> and zeroes it.</summary>
+    public const int SessionQueuedDelayIncrease = 0x62C;
+    /// <summary>int32: the frame the rule last queued an increase on; it queues none for 30 frames after.</summary>
+    public const int SessionLastIncreaseFrame = 0x634;
     /// <summary>int32: resimulations so far.</summary>
     public const int SessionResimCount = 0x63C;
-    /// <summary>int32: the ping.</summary>
+    /// <summary>int32: the ping, from the latest server message. The input delay rule (0x14125fc60) reads it every tick.</summary>
     public const int SessionPing = 0x658;
     /// <summary>float: the packet loss, in percent.</summary>
     public const int SessionPacketLossPercent = 0x65C;

@@ -659,6 +659,12 @@ public sealed class Client
             Status.PostMatchFreeze = Apply("PostMatchFreeze", c, PostMatchFreezePatch.Apply);
         }
 
+        // A fairness switch (always its default): the game's input delay follows a smoothed ping and comes back down.
+        if (Settings.InputDelayControl)
+        {
+            Status.InputDelay = Apply("InputDelay", c, InputDelayHooks.Apply);
+        }
+
         // Not a setting: the game's WB telemetry sends every click, with the player's session token,
         // IP and Steam id, to a third party. It is stopped for everyone, in layers, so one pattern
         // going missing does not bring it back: the Store's analytics return at once, the recorder

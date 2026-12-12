@@ -131,6 +131,23 @@ public sealed class Settings
         public static readonly SettingDef NetStats = SettingDef.Bool("Features", "NetStats", false);
         /// <summary>Runs the rollback node beside the game, for matches the server puts on the players' own machines (<see cref="P2P.RollbackNode"/>).</summary>
         public static readonly SettingDef RollbackNode = SettingDef.Bool("Features", "RollbackNode", true, fairness: true);
+        // The input delay control: the same for everyone, like the rollback node (Hooks.InputDelayHooks, Hooks.InputDelayPolicy)
+        /// <summary>Shows the game's input delay rule a smoothed ping and lowers the delay again once the ping has settled (<see cref="Hooks.InputDelayHooks"/>).</summary>
+        public static readonly SettingDef InputDelayControl = SettingDef.Bool("Features", "InputDelayControl", true, fairness: true);
+        /// <summary><see cref="Hooks.InputDelayOptions.WindowFrames"/>.</summary>
+        public static readonly SettingDef InputDelayWindowFrames = SettingDef.Int("Features", "InputDelayWindowFrames", 180, fairness: true);
+        /// <summary><see cref="Hooks.InputDelayOptions.OutlierSteps"/>.</summary>
+        public static readonly SettingDef InputDelayOutlierSteps = SettingDef.Int("Features", "InputDelayOutlierSteps", 2, fairness: true);
+        /// <summary><see cref="Hooks.InputDelayOptions.OutlierHoldFrames"/>.</summary>
+        public static readonly SettingDef InputDelayOutlierHoldFrames = SettingDef.Int("Features", "InputDelayOutlierHoldFrames", 30, fairness: true);
+        /// <summary><see cref="Hooks.InputDelayOptions.LowerMarginMs"/>.</summary>
+        public static readonly SettingDef InputDelayLowerMarginMs = SettingDef.Int("Features", "InputDelayLowerMarginMs", 6, fairness: true);
+        /// <summary><see cref="Hooks.InputDelayOptions.LowerAfterFrames"/>.</summary>
+        public static readonly SettingDef InputDelayLowerAfterFrames = SettingDef.Int("Features", "InputDelayLowerAfterFrames", 120, fairness: true);
+        /// <summary><see cref="Hooks.InputDelayOptions.LowerStepFrames"/>.</summary>
+        public static readonly SettingDef InputDelayLowerStepFrames = SettingDef.Int("Features", "InputDelayLowerStepFrames", 60, fairness: true);
+        /// <summary><see cref="Hooks.InputDelayOptions.Floor"/>.</summary>
+        public static readonly SettingDef InputDelayFloor = SettingDef.Int("Features", "InputDelayFloor", 2, fairness: true);
         // Patterns, valid for the final patch of the game (Unreal Engine 5.1.1.0)
         /// <summary>Finds the pak signature check's tail jump, for <see cref="Hooks.SigCheckPatch"/>.</summary>
         public static readonly SettingDef SigCheckPattern = SettingDef.Pattern("Patterns", "SigCheck", "48 8D 0D ? ? ? ? E9 ? ? ? ? CC CC CC CC 48 83 EC 28 E8 ? ? ? ? 48 89 05 ? ? ? ? 48 83 C4 28 C3 CC CC CC CC CC CC CC CC CC CC CC 48 8D 0D ? ? ? ? E9 ? ? ? ? CC CC CC CC 48 8D 0D ? ? ? ? E9 ? ? ? ? CC CC CC CC");
@@ -196,6 +213,14 @@ public sealed class Settings
         Rows.Notifications,
         Rows.NetStats,
         Rows.RollbackNode,
+        Rows.InputDelayControl,
+        Rows.InputDelayWindowFrames,
+        Rows.InputDelayOutlierSteps,
+        Rows.InputDelayOutlierHoldFrames,
+        Rows.InputDelayLowerMarginMs,
+        Rows.InputDelayLowerAfterFrames,
+        Rows.InputDelayLowerStepFrames,
+        Rows.InputDelayFloor,
         Rows.SigCheckPattern,
         Rows.EndpointLoaderPattern,
         Rows.ProdEndpointLoaderPattern,
@@ -463,6 +488,8 @@ public sealed class Settings
     private string Get(SettingDef def) => _values[def];
     private bool GetBool(SettingDef def) => ConfigFile.TryParseBool(_values[def], out bool value) && value;
     private ulong GetInt(SettingDef def) => ulong.Parse(_values[def], NumberStyles.None, CultureInfo.InvariantCulture);
+    // A whole number that fits an int, capped at 1,000,000 (frames, milliseconds, steps: none is meant to be larger).
+    private int GetSmallInt(SettingDef def) => (int)Math.Min(GetInt(def), 1_000_000UL);
 
     /// <summary>The byte pattern under <paramref name="key"/> in whichever [Patterns*] section holds it.</summary>
     public string Pattern(string key)
@@ -526,6 +553,17 @@ public sealed class Settings
     public bool NetStats => GetBool(Rows.NetStats);
     /// <inheritdoc cref="Rows.RollbackNode"/>
     public bool RollbackNode => GetBool(Rows.RollbackNode);
+    /// <inheritdoc cref="Rows.InputDelayControl"/>
+    public bool InputDelayControl => GetBool(Rows.InputDelayControl);
+    /// <summary>The input delay control's numbers, from the [Features] InputDelay* rows (<see cref="Hooks.InputDelayPolicy"/>).</summary>
+    public Hooks.InputDelayOptions InputDelayOptions => new(
+        WindowFrames: GetSmallInt(Rows.InputDelayWindowFrames),
+        OutlierSteps: GetSmallInt(Rows.InputDelayOutlierSteps),
+        OutlierHoldFrames: GetSmallInt(Rows.InputDelayOutlierHoldFrames),
+        LowerMarginMs: GetSmallInt(Rows.InputDelayLowerMarginMs),
+        LowerAfterFrames: GetSmallInt(Rows.InputDelayLowerAfterFrames),
+        LowerStepFrames: GetSmallInt(Rows.InputDelayLowerStepFrames),
+        Floor: GetSmallInt(Rows.InputDelayFloor));
     // Servers
     /// <inheritdoc cref="Rows.ServerUrl"/>
     public string ServerUrl => Get(Rows.ServerUrl);

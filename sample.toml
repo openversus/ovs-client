@@ -92,6 +92,37 @@ NetStats = false
 # on a server, the game connects to this node. Without it, those matches can't be played.
 RollbackNode = true
 
+# TL;DR: Keeps a short lag spike from raising your input delay for the rest of the match.
+#
+# The game raises its input delay when your ping goes up and never lowers it again. With this on,
+# the game sees your ping smoothed over the last few seconds, so a brief spike does not raise the
+# delay, and the delay comes back down one step at a time once your ping has settled.
+#
+# This and the InputDelay settings below are the same for every player, so the mod always uses
+# the values shown here; changing them in this file does nothing.
+InputDelayControl = true
+
+# How many frames (60 a second) of ping the smoothed ping is the median of.
+InputDelayWindowFrames = 180
+
+# A ping that would raise the delay by this many steps or more at once counts as a spike.
+InputDelayOutlierSteps = 2
+
+# For how many frames a spike is left out of the smoothed ping before it counts.
+InputDelayOutlierHoldFrames = 30
+
+# Milliseconds added to the smoothed ping before deciding a lower delay would do, so a ping on the edge does not flap.
+InputDelayLowerMarginMs = 6
+
+# How many frames in a row a lower delay must do before the delay is lowered.
+InputDelayLowerAfterFrames = 120
+
+# How many more frames each further step down needs.
+InputDelayLowerStepFrames = 60
+
+# The delay is never lowered below this.
+InputDelayFloor = 2
+
 # ---------------------------------------------------------------------------
 # Byte patterns the mod uses to find things in the game, made for the game's final patch.
 # Don't change these unless you know exactly why; a wrong one can break the feature it belongs to.

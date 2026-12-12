@@ -48,10 +48,15 @@ public sealed class HookStatus
     public bool PvPBotsOff { get; set; }
     /// <summary>The engine's RequestExit is resolved, so an update closes the game through the engine (<see cref="GameExitHook"/>).</summary>
     public bool GameExit { get; set; }
+    /// <summary>
+    /// The input delay control is hooked in (<see cref="InputDelayHooks"/>): the game's delay rule sees a smoothed ping, and the
+    /// delay is lowered again once the ping has settled.
+    /// </summary>
+    public bool InputDelay { get; set; }
 
     /// <summary>Every flag as name=value on one line, for the log.</summary>
     public override string ToString() =>
-        $"sigcheck={AntiSigCheck} gameEndpoint={GameEndpointSwap} prodEndpoint={ProdEndpointSwap} sunset={SunsetDate} ue={UeFuncs} dialog={Dialog} notifs={Notifications} stocks={Stocks} friendlyFire={FriendlyFire} creatorCredits={CreatorCredits} labRandom={LabRandomFighter} postMatchFreeze={PostMatchFreeze} sunsetCallers={SunsetCallers} requestHeaders={RequestHeaders} telemetryOff={TelemetryOff} telemetryRecordOff={TelemetryRecordOff} telemetryShopOff={TelemetryShopOff} pvpBotsOff={PvPBotsOff} hydraZstd={HydraZstd} gameExit={GameExit}";
+        $"sigcheck={AntiSigCheck} gameEndpoint={GameEndpointSwap} prodEndpoint={ProdEndpointSwap} sunset={SunsetDate} ue={UeFuncs} dialog={Dialog} notifs={Notifications} stocks={Stocks} friendlyFire={FriendlyFire} creatorCredits={CreatorCredits} labRandom={LabRandomFighter} postMatchFreeze={PostMatchFreeze} sunsetCallers={SunsetCallers} requestHeaders={RequestHeaders} telemetryOff={TelemetryOff} telemetryRecordOff={TelemetryRecordOff} telemetryShopOff={TelemetryShopOff} pvpBotsOff={PvPBotsOff} hydraZstd={HydraZstd} gameExit={GameExit} inputDelay={InputDelay}";
 }
 
 /// <summary>What every hook needs: the image, the pattern resolver, the settings and the log.</summary>
