@@ -14,8 +14,9 @@ namespace OpenVersus.Hooks;
 /// quit command end up; the engine then shuts down as it does from the menu (session closed, settings saved). With Force
 /// true it ends in TerminateProcess, which is what the updater did by hand before this. Found by its prologue, and
 /// hooked at its entry: every exit the game asks for itself (Alt+F4 and the window's close button arrive here through
-/// the window-close handler, the menu's quit through the console command) is reported to the server first
-/// (<see cref="Report"/>), which decides whether it was a match walked out on; the mod's own request is not reported.
+/// the window-close handler, the menu's quit through the console command) is first told to the rollback node, so the
+/// other players of a match hear it was a quit (<see cref="NodeQuitTimeout"/>), then reported to the server
+/// (<see cref="Report"/>), which decides whether it was a match walked out on; the mod's own request is neither.
 /// </summary>
 public static unsafe class GameExitHook
 {
@@ -28,6 +29,12 @@ public static unsafe class GameExitHook
     /// <summary>How long the report may take: the exit waits for it, on the game thread.</summary>
     public static readonly TimeSpan ReportTimeout = TimeSpan.FromMilliseconds(1500);
 
+    /// <summary>
+    /// How long the exit waits for the rollback node's answer to "the player is quitting": on Windows the node dies with
+    /// the game's process, so its leave must be out before the exit goes on.
+    /// </summary>
+    public static readonly TimeSpan NodeQuitTimeout = TimeSpan.FromMilliseconds(300);
+
     // sub rsp, 0x28; test cl, cl: moved whole into the gateway (the je after them reads the flags test leaves, which the
     // gateway's jump back does not touch).
     private static readonly byte[] s_prologue = [0x48, 0x83, 0xEC, 0x28, 0x84, 0xC9];
@@ -35,6 +42,7 @@ public static unsafe class GameExitHook
     private static volatile bool s_own;
     private static string s_reportUrl = "";
     private static IHttpTransport? s_http;
+    private static volatile Func<TimeSpan, bool>? s_tellNode;
     private static ILogger? s_log;
 
     /// <summary>
@@ -69,24 +77,73 @@ public static unsafe class GameExitHook
         return true;
     }
 
-    /// <summary>Where quits are reported: the server and the transport that carries the client's identity. Nothing is reported until this is called.</summary>
-    public static void Attach(string serverUrl, IHttpTransport http)
+    /// <summary>
+    /// Where quits are reported: the server and the transport that carries the client's identity, and
+    /// <paramref name="tellNode"/>, which tells the rollback node and returns whether it answered within the time given
+    /// (it is called at the exit, so it may find the node that was started after this). Nothing is reported until this is called.
+    /// </summary>
+    public static void Attach(string serverUrl, IHttpTransport http, Func<TimeSpan, bool>? tellNode = null)
     {
         s_reportUrl = Urls.Join(serverUrl, ReportPath)?.ToString() ?? "";
         s_http = http;
+        s_tellNode = tellNode;
     }
 
     [UnmanagedCallersOnly]
     private static void OnRequestExit(byte force)
     {
-        HookGuard.Run("RequestExit", force, static f =>
-        {
-            if (!s_own && s_http is { } http && s_reportUrl.Length > 0)
-            {
-                Report(http, s_reportUrl, f != 0, s_log);
-            }
-        });
+        HookGuard.Run("RequestExit", force, static f => BeforeExit(f != 0, s_own, s_tellNode, s_http, s_reportUrl, s_log));
         s_original(force);
+    }
+
+    /// <summary>
+    /// What runs before the engine's exit: for an exit that is not the mod's own (<paramref name="own"/>), the node is told
+    /// first and waited for up to <see cref="NodeQuitTimeout"/>, then the quit is reported to the server. Whatever the node
+    /// does, the exit goes on.
+    /// </summary>
+    internal static void BeforeExit(bool forced, bool own, Func<TimeSpan, bool>? tellNode, IHttpTransport? http, string reportUrl, ILogger? log)
+    {
+        if (own)
+        {
+            return;
+        }
+
+        TellNode(tellNode, log);
+        if (http != null && reportUrl.Length > 0)
+        {
+            Report(http, reportUrl, forced, log);
+        }
+    }
+
+    private static void TellNode(Func<TimeSpan, bool>? tellNode, ILogger? log)
+    {
+        if (tellNode == null)
+        {
+            log?.Debug("[Exit] No rollback node to tell about the quit");
+            return;
+        }
+
+        try
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            if (tellNode(NodeQuitTimeout))
+            {
+                log?.Info($"[Exit] The rollback node was told the player is quitting and answered ({clock.ElapsedMilliseconds} ms)");
+            }
+            else if (clock.Elapsed < NodeQuitTimeout / 2)
+            {
+                // A false well before the time is up is no wait at all: nothing to send to, or the send failed.
+                log?.Warn("[Exit] The rollback node could not be told about the quit (no node running, no port yet, or a socket error); the exit goes on");
+            }
+            else
+            {
+                log?.Warn($"[Exit] The rollback node did not answer the quit within {NodeQuitTimeout.TotalMilliseconds:F0} ms; the exit goes on");
+            }
+        }
+        catch (Exception e)
+        {
+            log?.Warn($"[Exit] Telling the rollback node about the quit failed ({e.Message}); the exit goes on");
+        }
     }
 
     /// <summary>

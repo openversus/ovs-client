@@ -230,7 +230,7 @@ public static class Mvs
 /// <summary>EMvsNotificationCategory: how the game files a notification.</summary>
 public enum EMvsNotificationCategory : byte
 {
-    /// <summary>No category; what the client sends.</summary>
+    /// <summary>No category; what the client sends unless it asks for another (a notice from the rollback node is System).</summary>
     None = 0,
     /// <summary>The game's Social category.</summary>
     Social,
@@ -326,7 +326,7 @@ public unsafe struct FMvsNotificationData
     /// for from outside the game's own flow; see <see cref="GameUi.ShowNotification"/>.
     /// </summary>
     public ulong WidgetClass;
-    /// <summary>The category; the client sends <see cref="EMvsNotificationCategory.None"/>.</summary>
+    /// <summary>The category; <see cref="EMvsNotificationCategory.None"/> unless the caller asks for another.</summary>
     public EMvsNotificationCategory Category;
     /// <summary>Dismisses the notification when it is clicked.</summary>
     [MarshalAs(UnmanagedType.U1)] public bool AutoDismissWhenClicked;

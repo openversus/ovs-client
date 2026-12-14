@@ -33,4 +33,20 @@ public class EngineTests
         // Without the override and without a game instance, still not up.
         Assert.False(Engine.IsUp);
     }
+
+    /// <summary>The game shows a toast during a match only when its category is System; the category must reach the data.</summary>
+    [Fact]
+    public void ShowNotification_passes_the_category()
+    {
+        var category = typeof(GameUi).GetMethod(nameof(GameUi.ShowNotification))!.GetParameters().Single(p => p.Name == "category");
+        Assert.Equal(EMvsNotificationCategory.None, (EMvsNotificationCategory)category.DefaultValue!);
+
+        var none = GameUi.BuildNotification(default, 5.0f, true, EMvsNotificationCategory.None);
+        Assert.Equal((byte)0, (byte)none.Category);
+
+        var system = GameUi.BuildNotification(default, 8.0f, false, EMvsNotificationCategory.System);
+        Assert.Equal((byte)3, (byte)system.Category);
+        Assert.Equal(8.0f, system.TimeoutSeconds);
+        Assert.False(system.AutoDismissWhenClicked);
+    }
 }

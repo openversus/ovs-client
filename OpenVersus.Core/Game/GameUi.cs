@@ -76,8 +76,11 @@ public static unsafe class GameUi
         return get == null || FighterGameInstance == 0 ? 0 : get(FighterGameInstance);
     }
 
-    /// <summary>Shows a toast. Returns the manager it went to, or 0 if there was none yet.</summary>
-    public static nint ShowNotification(string? text, string? caption, float timeoutSeconds = 5.0f, bool autoDismissWhenClicked = true, bool setWidgetClass = false)
+    /// <summary>
+    /// Shows a toast. Returns the manager it went to, or 0 if there was none yet. During a match the game shows
+    /// only <see cref="EMvsNotificationCategory.System"/> (or Matchmaking); any other category waits for a menu.
+    /// </summary>
+    public static nint ShowNotification(string? text, string? caption, float timeoutSeconds = 5.0f, bool autoDismissWhenClicked = true, bool setWidgetClass = false, EMvsNotificationCategory category = EMvsNotificationCategory.None)
     {
         Engine.Require("ShowNotification");
         nint manager = NotificationManager();
@@ -103,9 +106,7 @@ public static unsafe class GameUi
             data.Caption = UE.MakeText(caption);
         }
 
-        data.TimeoutSeconds = timeoutSeconds;
-        data.AutoDismissWhenClicked = autoDismissWhenClicked;
-        data.Category = EMvsNotificationCategory.None;
+        data = BuildNotification(data, timeoutSeconds, autoDismissWhenClicked, category);
         // A notification with no widget class is silently dropped by the manager when it is
         // asked from outside the game's own flow (the poller found this); the startup toast
         // never needed it.
@@ -120,6 +121,18 @@ public static unsafe class GameUi
         }
         request(manager, &data);
         return manager;
+    }
+
+    /// <summary>
+    /// The part of <see cref="ShowNotification"/> that needs no engine: <paramref name="data"/> with the timeout,
+    /// the click behavior and the category set.
+    /// </summary>
+    internal static FMvsNotificationData BuildNotification(FMvsNotificationData data, float timeoutSeconds, bool autoDismissWhenClicked, EMvsNotificationCategory category)
+    {
+        data.TimeoutSeconds = timeoutSeconds;
+        data.AutoDismissWhenClicked = autoDismissWhenClicked;
+        data.Category = category;
+        return data;
     }
 
     /// <summary>Opens a dialog; returns the UMvsDialog, or 0 when the frontend is not ready.</summary>

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -272,6 +273,10 @@ public sealed class RollbackNode : IDisposable
     private bool _isNodeItself;
     private volatile bool _stopping;
     private Thread? _keepAlive;
+    private readonly NoticeIds _noticeIds = new();
+    private int _keepalivesSent;
+    private int _receiveErrors;
+    private int _sendErrors;
 
     /// <summary>A node for the mod in <paramref name="modDirectory"/>, told to reach the OpenVersus server at <paramref name="serverUrl"/> and the rendezvous at <paramref name="rendezvous"/> (host:port, or "" for none).</summary>
     /// <param name="unixPath">Turns a Windows path into Wine's Linux path; null outside Wine.</param>
@@ -290,7 +295,25 @@ public sealed class RollbackNode : IDisposable
     }
 
     /// <summary>The UDP port the node listens on; 0 until it has reported one (<see cref="WaitForPort"/>).</summary>
-    public ushort Port { get; private set; }
+    public ushort Port { get; internal set; }
+
+    /// <summary>
+    /// Called with each new notice the node sends (<see cref="NodeMessages.TryDecodeNotice"/>), once per id, on the
+    /// keepalive thread. Set it before <see cref="Start"/>.
+    /// </summary>
+    public Action<NodeNotice>? NoticeReceived { get; set; }
+
+    /// <summary>This launch's token, which every datagram between the mod and its node carries.</summary>
+    internal ulong Token => _token;
+
+    /// <summary>Keepalives sent so far (tests read it to see the cadence held).</summary>
+    internal int KeepalivesSent => Volatile.Read(ref _keepalivesSent);
+
+    /// <summary>Failed waits or receives on the keepalive socket so far (tests read it to see the error path ran).</summary>
+    internal int ReceiveErrors => Volatile.Read(ref _receiveErrors);
+
+    /// <summary>Failed keepalive sends so far (on Linux a closed port comes back at the next send, not the receive).</summary>
+    internal int SendErrors => Volatile.Read(ref _sendErrors);
 
     /// <summary>Whether <see cref="Start"/> succeeded and <see cref="Stop"/> has not run.</summary>
     public bool Running => _process != 0 && !_stopping;
@@ -479,19 +502,54 @@ public sealed class RollbackNode : IDisposable
             return;
         }
 
+        RunKeepAlive(ParentKeepAlive.Interval);
+    }
+
+    /// <summary>
+    /// One keepalive to the node each <paramref name="interval"/> until <see cref="Stop"/>, and in between, a wait on the
+    /// same socket for what the node sends back to it (<see cref="OnDatagram"/>). The socket is connected to the node, so
+    /// it only takes the node's datagrams and sees the node's closed port as an error. A timeout is the normal end of a
+    /// wait; any error is "no notice", and the rest of the interval is slept out, so the loop neither spins nor ends.
+    /// </summary>
+    internal void RunKeepAlive(TimeSpan interval)
+    {
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         var node = new IPEndPoint(IPAddress.Loopback, Port);
+        bool connected = false;
+        try
+        {
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            socket.Connect(node);
+            connected = true;
+        }
+        catch (SocketException e)
+        {
+            // SendTo below still reaches the node; only the filtering and the error reports of a connected socket are lost.
+            _log.Debug($"[Node] Keepalive socket not connected to 127.0.0.1:{Port} ({e.SocketErrorCode})");
+        }
+
         byte[] message = ParentKeepAlive.Encode(_token);
+        byte[] buffer = new byte[65536];
         bool failed = false;
         while (!_stopping)
         {
             try
             {
-                socket.SendTo(message, node);
+                if (connected)
+                {
+                    socket.Send(message);
+                }
+                else
+                {
+                    socket.SendTo(message, node);
+                }
+
+                Interlocked.Increment(ref _keepalivesSent);
                 failed = false;
             }
             catch (SocketException e)
             {
+                Interlocked.Increment(ref _sendErrors);
                 if (!failed)
                 {
                     _log.Warn($"[Node] Keepalive to 127.0.0.1:{Port} failed ({e.SocketErrorCode}); the node exits if this keeps up");
@@ -500,7 +558,129 @@ public sealed class RollbackNode : IDisposable
                 failed = true;
             }
 
-            Thread.Sleep(ParentKeepAlive.Interval);
+            ReceiveUntil(socket, buffer, Stopwatch.GetTimestamp() + (long)(interval.TotalSeconds * Stopwatch.Frequency));
+        }
+    }
+
+    /// <summary>Reads what arrives on <paramref name="socket"/> until <paramref name="due"/> (a <see cref="Stopwatch"/> timestamp).</summary>
+    private void ReceiveUntil(Socket socket, byte[] buffer, long due)
+    {
+        while (!_stopping)
+        {
+            TimeSpan left = Remaining(due);
+            if (left <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            int length;
+            EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+            try
+            {
+                if (!socket.Poll((int)Math.Max(1, left.TotalMicroseconds), SelectMode.SelectRead))
+                {
+                    return;
+                }
+
+                length = socket.ReceiveFrom(buffer, ref from);
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
+            {
+                // On Windows (and Wine) a send to a closed port comes back as a reset (10054) on the next receive.
+                Interlocked.Increment(ref _receiveErrors);
+                _log.Debug($"[Node] Keepalive socket: {(e is SocketException s ? s.SocketErrorCode.ToString() : e.GetType().Name)}; waiting for the next keepalive");
+                left = Remaining(due);
+                if (left > TimeSpan.Zero)
+                {
+                    Thread.Sleep(left);
+                }
+
+                return;
+            }
+
+            OnDatagram(buffer.AsSpan(0, length), from as IPEndPoint);
+        }
+    }
+
+    private static TimeSpan Remaining(long due) => TimeSpan.FromSeconds((double)(due - Stopwatch.GetTimestamp()) / Stopwatch.Frequency);
+
+    /// <summary>
+    /// One datagram from the keepalive socket: a notice is raised when it comes from 127.0.0.1 and the node's port, decodes
+    /// for this launch's token and has an id not raised before. Anything else is dropped.
+    /// </summary>
+    internal void OnDatagram(ReadOnlySpan<byte> datagram, IPEndPoint? from)
+    {
+        if (from == null || !from.Address.Equals(IPAddress.Loopback) || from.Port != Port)
+        {
+            _log.Debug($"[Node] Dropped a datagram from {from} on the keepalive socket");
+            return;
+        }
+
+        if (!NodeMessages.TryDecodeNotice(datagram, _token, out NodeNotice notice))
+        {
+            _log.Debug($"[Node] Dropped a {datagram.Length}-byte datagram from the node that is not a notice");
+            return;
+        }
+
+        if (!_noticeIds.IsNew(notice.Id))
+        {
+            _log.Debug($"[Node] Dropped notice {notice.Id}: already raised");
+            return;
+        }
+
+        try
+        {
+            NoticeReceived?.Invoke(notice);
+        }
+        catch (Exception e)
+        {
+            _log.Warn($"[Node] Notice {notice.Id} could not be handed on ({e.Message})");
+        }
+    }
+
+    /// <summary>
+    /// Tells the node the player is quitting (<see cref="NodeMessages.EncodeQuit"/>), on a socket of its own, and waits up to
+    /// <paramref name="timeout"/> for its answer. True when the node answered; false when there is no port yet, the node is
+    /// stopped, nothing valid came back in time, or anything failed. Never throws: it runs in the game's exit.
+    /// </summary>
+    public bool NotifyQuit(TimeSpan timeout)
+    {
+        ushort port = Port;
+        if (port == 0 || _stopping)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            var node = new IPEndPoint(IPAddress.Loopback, port);
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            socket.Connect(node);
+            socket.Send(NodeMessages.EncodeQuit(_token));
+            long due = Stopwatch.GetTimestamp() + (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+            byte[] buffer = new byte[65536];
+            while (true)
+            {
+                TimeSpan left = Remaining(due);
+                if (left <= TimeSpan.Zero || !socket.Poll((int)Math.Max(1, left.TotalMicroseconds), SelectMode.SelectRead))
+                {
+                    return false;
+                }
+
+                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                int length = socket.ReceiveFrom(buffer, ref from);
+                if (from is IPEndPoint sender && sender.Address.Equals(IPAddress.Loopback) && sender.Port == port
+                    && NodeMessages.IsQuitAck(buffer.AsSpan(0, length), _token))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            _log.Debug($"[Node] Quit not delivered to 127.0.0.1:{port} ({e.Message})");
+            return false;
         }
     }
 

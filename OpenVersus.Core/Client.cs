@@ -420,10 +420,26 @@ public sealed class Client
 
         var node = new RollbackNode(Directory, Settings.ServerUrl, rendezvous, Wine.IsWine, Log, Wine.IsWine ? Wine.UnixPath : null,
             onMac: Wine.IsWine && Runtime.Detect() == Identity.RuntimeEnvironment.CrossOver);
+        node.NoticeReceived = ShowNodeNotice;
         if (node.Start())
         {
             _node = node;
             _shutdown.Add(node.Stop);
+        }
+    }
+
+    /// <summary>
+    /// Shows a notice from the node as it came, as a System toast: the only category the game shows during a match. Plain
+    /// text only: the game refuses a System toast with an action or a button text.
+    /// </summary>
+    private void ShowNodeNotice(NodeNotice notice)
+    {
+        Log.Info($"[Node] Notice: {notice.Title}");
+        bool posted = GameThread.Post("NodeNotice", () => GameUi.ShowNotification(notice.Title.Length > 0 ? notice.Title : null, notice.Caption.Length > 0 ? notice.Caption : null,
+            notice.Seconds, setWidgetClass: true, category: EMvsNotificationCategory.System));
+        if (!posted)
+        {
+            Log.Warn($"[Node] Notice {notice.Id} not shown: the game window is not there yet");
         }
     }
 
@@ -641,7 +657,8 @@ public sealed class Client
         Status.GameExit = Apply("GameExit", c, GameExitHook.Apply);
         if (Settings.EnableServerProxy && !string.IsNullOrEmpty(Settings.ServerUrl))
         {
-            GameExitHook.Attach(Settings.ServerUrl, Http);
+            // The node is started after the hooks; the delegate reads it at the exit.
+            GameExitHook.Attach(Settings.ServerUrl, Http, tellNode: timeout => _node?.NotifyQuit(timeout) ?? false);
         }
 
         if (Settings.Dialog)

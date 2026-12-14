@@ -1,4 +1,7 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using OpenVersus.P2P;
 
 namespace OpenVersus.Tests;
@@ -270,5 +273,232 @@ public class RollbackNodeTests
         Assert.Equal(6, bytes[7]);
         Assert.Equal(new byte[] { 8, 7, 6, 5, 4, 3, 2, 1 }, bytes[8..]);
         Assert.Equal(ulong.MaxValue, BinaryPrimitives.ReadUInt64LittleEndian(ParentKeepAlive.Encode(ulong.MaxValue).AsSpan(8)));
+    }
+
+    // The keepalive loop, driven with a loopback socket standing in for the node and a short interval. The node itself is
+    // never started: Port is set by hand, as the port file would.
+
+    private static readonly TimeSpan ShortInterval = TimeSpan.FromMilliseconds(100);
+
+    private static Socket StandIn(int port = 0)
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
+        return socket;
+    }
+
+    private static ushort PortOf(Socket socket) => (ushort)((IPEndPoint)socket.LocalEndPoint!).Port;
+
+    /// <summary>The next keepalive at the stand-in, and where it came from; null when none comes within a second.</summary>
+    private static IPEndPoint? NextKeepalive(Socket standIn, ulong token)
+    {
+        var buffer = new byte[2048];
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(1))
+        {
+            if (!standIn.Poll(100_000, SelectMode.SelectRead))
+            {
+                continue;
+            }
+
+            EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+            int length = standIn.ReceiveFrom(buffer, ref from);
+            if (buffer.AsSpan(0, length).SequenceEqual(ParentKeepAlive.Encode(token)))
+            {
+                return (IPEndPoint)from;
+            }
+        }
+
+        return null;
+    }
+
+    private static int CountKeepalives(Socket standIn, ulong token, TimeSpan during, Action? meanwhile = null)
+    {
+        var buffer = new byte[2048];
+        var clock = Stopwatch.StartNew();
+        int count = 0;
+        while (clock.Elapsed < during)
+        {
+            meanwhile?.Invoke();
+            if (!standIn.Poll(10_000, SelectMode.SelectRead))
+            {
+                continue;
+            }
+
+            EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+            int length = standIn.ReceiveFrom(buffer, ref from);
+            if (buffer.AsSpan(0, length).SequenceEqual(ParentKeepAlive.Encode(token)))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static Thread RunKeepAlive(RollbackNode node, TimeSpan interval)
+    {
+        var thread = new Thread(() => node.RunKeepAlive(interval)) { IsBackground = true, Name = "test keepalive" };
+        thread.Start();
+        return thread;
+    }
+
+    private static void StopAndJoin(RollbackNode node, Thread thread)
+    {
+        node.Stop();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(3)), "the keepalive loop ends after Stop");
+    }
+
+    private static bool WaitFor(Func<bool> condition, TimeSpan timeout)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (clock.Elapsed > timeout)
+            {
+                return false;
+            }
+
+            Thread.Sleep(10);
+        }
+
+        return true;
+    }
+
+    private static int Count(List<NodeNotice> raised)
+    {
+        lock (raised)
+        {
+            return raised.Count;
+        }
+    }
+
+    [Fact]
+    public void ANoticeSentToTheKeepalivesSourceIsRaised_OneFromAnotherPortIsNot()
+    {
+        using var standIn = StandIn();
+        using var stranger = StandIn();
+        using var node = NodeNoticeTests.TestNode(out var raised);
+        node.Port = PortOf(standIn);
+        var thread = RunKeepAlive(node, ShortInterval);
+        try
+        {
+            IPEndPoint? mod = NextKeepalive(standIn, node.Token);
+            Assert.NotNull(mod);
+            Assert.Equal(IPAddress.Loopback, mod.Address);
+
+            // A valid notice for this launch, but from another port: nothing.
+            stranger.SendTo(NodeNoticeTests.Notice(node.Token, 1, 8, "stranger", "x"), mod);
+            Assert.False(WaitFor(() => Count(raised) > 0, TimeSpan.FromMilliseconds(400)));
+
+            // The same id from the node's port: raised, once, even when sent twice.
+            standIn.SendTo(NodeNoticeTests.Notice(node.Token, 1, 8, "Title", "Caption"), mod);
+            standIn.SendTo(NodeNoticeTests.Notice(node.Token, 1, 8, "Title", "Caption"), mod);
+            Assert.True(WaitFor(() => Count(raised) > 0, TimeSpan.FromSeconds(2)));
+            Thread.Sleep(200);
+            lock (raised)
+            {
+                Assert.Equal(new NodeNotice(1, 8, "Title", "Caption"), Assert.Single(raised));
+            }
+        }
+        finally
+        {
+            StopAndJoin(node, thread);
+        }
+    }
+
+    [Fact]
+    public void KeepalivesKeepTheirCadenceWhileNoticesArriveAndAfterTheStandInCloses()
+    {
+        var standIn = StandIn();
+        ushort port = PortOf(standIn);
+        using var node = NodeNoticeTests.TestNode(out var raised);
+        node.Port = port;
+        var thread = RunKeepAlive(node, ShortInterval);
+        try
+        {
+            IPEndPoint mod = NextKeepalive(standIn, node.Token)!;
+            Assert.NotNull(mod);
+
+            // A notice every few milliseconds for a second: the keepalives still come ten to the second.
+            uint id = 0;
+            var lastSent = Stopwatch.StartNew();
+            int during = CountKeepalives(standIn, node.Token, TimeSpan.FromSeconds(1), () =>
+            {
+                if (lastSent.ElapsedMilliseconds >= 5)
+                {
+                    standIn.SendTo(NodeNoticeTests.Notice(node.Token, ++id, 8, "n", "c"), mod);
+                    lastSent.Restart();
+                }
+            });
+            Assert.InRange(during, 7, 13);
+            Assert.True(WaitFor(() => Count(raised) == (int)id, TimeSpan.FromSeconds(2)), $"{Count(raised)} of {id} notices raised");
+
+            // The stand-in goes away: a connected socket hears the closed port as an error, at the next receive on Windows
+            // (a reset) and at the next send on Linux. Either way the loop neither spins nor ends.
+            standIn.Dispose();
+            int sentBefore = node.KeepalivesSent;
+            Thread.Sleep(1000);
+            int sentWhileClosed = node.KeepalivesSent - sentBefore;
+            Assert.InRange(sentWhileClosed, 6, 13);
+            Assert.True(node.ReceiveErrors + node.SendErrors > 0, "the closed port came back as an error");
+
+            // A stand-in on the same port again: keepalives arrive at it.
+            using var again = StandIn(port);
+            int after = CountKeepalives(again, node.Token, TimeSpan.FromMilliseconds(600));
+            Assert.InRange(after, 3, 8);
+        }
+        finally
+        {
+            standIn.Dispose();
+            StopAndJoin(node, thread);
+        }
+    }
+
+    [Fact]
+    public void NotifyQuitIsTrueOnTheNodesAck()
+    {
+        using var standIn = StandIn();
+        using var node = NodeNoticeTests.TestNode(out _);
+        node.Port = PortOf(standIn);
+        byte[]? quit = null;
+        var answer = new Thread(() =>
+        {
+            var buffer = new byte[2048];
+            if (!standIn.Poll(2_000_000, SelectMode.SelectRead))
+            {
+                return;
+            }
+
+            EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+            int length = standIn.ReceiveFrom(buffer, ref from);
+            quit = buffer[..length];
+            // Something that is not the ack first (the wrong token), then the ack.
+            byte[] ack = [.. NodeMessages.EncodeQuit(node.Token)];
+            ack[7] = NodeMessages.QuitAckKind;
+            byte[] wrong = [.. ack];
+            wrong[8] ^= 1;
+            standIn.SendTo(wrong, from);
+            standIn.SendTo(ack, from);
+        });
+        answer.Start();
+
+        Assert.True(node.NotifyQuit(TimeSpan.FromSeconds(2)));
+        Assert.True(answer.Join(TimeSpan.FromSeconds(3)));
+        Assert.Equal(NodeMessages.EncodeQuit(node.Token), quit);
+    }
+
+    [Fact]
+    public void NotifyQuitIsFalseOnSilenceWithinTheTimeout_AndWithoutAPort()
+    {
+        using var standIn = StandIn();
+        using var node = NodeNoticeTests.TestNode(out _);
+        Assert.False(node.NotifyQuit(TimeSpan.FromMilliseconds(200)));
+
+        node.Port = PortOf(standIn);
+        var clock = Stopwatch.StartNew();
+        Assert.False(node.NotifyQuit(TimeSpan.FromMilliseconds(200)));
+        Assert.InRange(clock.ElapsedMilliseconds, 150, 1000);
+        Assert.True(standIn.Available > 0, "the quit reached the stand-in");
     }
 }
