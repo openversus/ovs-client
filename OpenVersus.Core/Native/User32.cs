@@ -19,8 +19,6 @@ public static unsafe partial class User32
     public const int WH_KEYBOARD = 2;
     /// <summary>The F1 key.</summary>
     public const int VK_F1 = 0x70;
-    /// <summary>The F9 key.</summary>
-    public const int VK_F9 = 0x78;
 
     /// <summary>MessageBoxW: blocks until the player dismisses it.</summary>
     [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
